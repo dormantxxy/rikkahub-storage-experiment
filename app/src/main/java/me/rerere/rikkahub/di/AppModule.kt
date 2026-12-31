@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.di
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.AppScope
@@ -102,8 +103,11 @@ val appModule = module {
         appScope.launch(Dispatchers.IO) {
             runCatching { repository.migrateLegacyConversationNodes() }
                 .onFailure { android.util.Log.w("AppModule", "legacy node migration failed", it) }
-            // 附件引用索引：建好后删附件时的引用检查是 O(1)；
-            // 没建好之前 hasFileReference 会退回逐行扫（结果正确，只是慢）
+            // 附件引用索引：建好后删附件时的引用检查是 O(1)。
+            // 推迟 10 秒再建：扫描要读全部 jsonl（202MB），是启动后最大的一笔 CPU/IO 开销，
+            // 紧跟迁移跑会跟首帧渲染抢 CPU，冷启动可感知变卡。推迟期间
+            // hasFileReference 走逐行扫兜底，功能不受影响
+            delay(10_000)
             runCatching { logStore.buildFileRefIndex() }
                 .onFailure { android.util.Log.w("AppModule", "file ref index build failed", it) }
         }

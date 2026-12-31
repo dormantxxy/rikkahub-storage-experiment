@@ -1014,7 +1014,7 @@ class ConversationLogStore(
             for (raw in lines) {
                 val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: continue
                 if (obj["k"]?.jsonPrimitive?.content != "n") continue
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+                val id = obj["id"]?.jsonPrimitive?.content ?: return null
                 val select = obj["s"]?.jsonPrimitive?.intOrNull ?: 0
                 val messages = obj["m"]?.jsonArray?.mapNotNull { item ->
                     runCatching { json.decodeFromJsonElement(UIMessage.serializer(), item) }.getOrNull()

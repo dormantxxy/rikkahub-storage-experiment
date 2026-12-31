@@ -19,7 +19,6 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
-import me.rerere.rikkahub.utils.str
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.io.File
 import java.io.FileOutputStream
@@ -1015,7 +1014,7 @@ class ConversationLogStore(
             for (raw in lines) {
                 val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: continue
                 if (obj["k"]?.jsonPrimitive?.content != "n") continue
-                val id = obj.str("id") ?: return null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
                 val select = obj["s"]?.jsonPrimitive?.intOrNull ?: 0
                 val messages = obj["m"]?.jsonArray?.mapNotNull { item ->
                     runCatching { json.decodeFromJsonElement(UIMessage.serializer(), item) }.getOrNull()

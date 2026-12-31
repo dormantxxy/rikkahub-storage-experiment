@@ -187,7 +187,7 @@ class ChatService(
         }
     }
 
-    private val sessionManager = ConversationSessionManager(
+    private val sessionManager: ConversationSessionManager = ConversationSessionManager(
         scope = appScope,
         store = conversationStore,
         createInitialConversation = { id ->

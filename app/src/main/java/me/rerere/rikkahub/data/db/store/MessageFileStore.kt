@@ -28,7 +28,7 @@ class MessageFileStore(
     /** 每个会话的排序后消息文件索引；避免每次读都列 656 个文件并正则排序 */
     private val indexCache = HashMap<String, List<File>>()
 
-    private fun dirOf(conversationId: String): File = File(rootDir, conversationId, "m")
+    private fun dirOf(conversationId: String): File = File(File(rootDir, conversationId), "m")
 
     /** 按序号升序排列所有消息文件（命中缓存时 0 次列目录） */
     private fun filesOf(conversationId: String): List<File> {

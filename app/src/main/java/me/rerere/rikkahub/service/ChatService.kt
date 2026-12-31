@@ -18,9 +18,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -268,12 +265,12 @@ class ChatService(
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
         sessionManager.getConversationFlow(conversationId)
 
-    /** 订阅该会话的后台补齐状态（session 可能稍后创建，所以用 flow 动态取） */
-    fun getPagedFillActive(conversationId: Uuid): StateFlow<Boolean> =
-        sessionManager.sessionsFlow
-            .map { it[conversationId]?.pagedFillActive ?: kotlinx.coroutines.flow.flowOf(false) }
-            .flatMapLatest { it }
-            .stateIn(appScope, SharingStarted.WhileSubscribed(5000), true)
+    /** 切到新会话时停掉其他会话的后台补齐，避免抢 IO 造成卡顿 */
+    private fun cancelOtherPagedFills(activeId: Uuid) {
+        sessionManager.snapshot().forEach { session ->
+            if (session.id != activeId) session.cancelPagedFill()
+        }
+    }
 
     /** 会话的最新内容：已加载的以内存为准，否则读数据库 */
     suspend fun getConversation(conversationId: Uuid): Conversation? =
@@ -335,12 +332,14 @@ class ChatService(
      * 会话还不存在时用 [assistantId] 新建（为空则用当前助手）：显式传入，避免其他会话初始化时并发改了当前助手。
      */
     suspend fun initializeConversation(conversationId: Uuid, assistantId: Uuid? = null) {
+        cancelOtherPagedFills(conversationId)
         withLoadedSession(conversationId, newConversationAssistantId = assistantId) { session ->
             settingsStore.selectAssistant(session.state.value.assistantId)
         }
     }
 
     private suspend fun ensureInitialized(session: ConversationSession) {
+        cancelOtherPagedFills(session.id)
         session.initialize(
             load = { loadConversationTail(session.id) },
             create = { newConversation(session.id) },
@@ -368,7 +367,6 @@ class ChatService(
         val tail = session.state.value
         if (session.state.value.messageNodes.isEmpty()) return
         if (session.pagedFillJob?.isActive == true) return
-        // 同步置位（在 launch 之前），UI 不会读到 false 而提前按尾段定位
         session.pagedFillActive.value = true
         session.pagedFillJob = appScope.launch(Dispatchers.IO) {
             try {
@@ -377,9 +375,18 @@ class ChatService(
                 if (initial.second.fromLegacy) return@launch
                 var page = initial.second.earliestLoadedPage - 1
                 while (page >= 0 && isActive) {
-                    val older = conversationRepo.loadMessageNodesOlderPage(convId, page) ?: break
+                    // 一次读 8 页（~256KB），只在整批读完后更新一次会话状态，
+                    // 避免逐页重组造成滑动/渲染卡顿
+                    val batch = ArrayList<Int>()
+                    var next = page
+                    while (next >= 0 && batch.size < 8) {
+                        batch.add(next)
+                        next--
+                    }
+                    val older = conversationRepo.loadMessageNodesOlderBatch(convId, batch)
+                    if (older.isEmpty()) break
                     session.prependLoadedNodes(older)
-                    page--
+                    page = next
                 }
             } finally {
                 session.pagedFillActive.value = false

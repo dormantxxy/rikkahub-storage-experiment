@@ -361,6 +361,13 @@ class ConversationSession(
     }
 
     @Synchronized
+    /** 切走时主动停止补齐（不等 5 秒空闲回收） */
+    fun cancelPagedFill() {
+        pagedFillJob?.cancel()
+        pagedFillJob = null
+        pagedFillActive.value = false
+    }
+
     fun cleanup() {
         _generationJob.value = null
         cancelJobs()

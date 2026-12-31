@@ -119,7 +119,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
 
     val setting by vm.settings.collectAsStateWithLifecycle()
     val conversation by vm.conversation.collectAsStateWithLifecycle()
-    val pagedFillActive by vm.pagedFillActive.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -176,19 +175,33 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
         vm.applyIncomingContent(files, text?.base64Decode())
     }
 
-    val chatListState = rememberLazyListState()
-    LaunchedEffect(nodeId, pagedFillActive, conversation.messageNodes.size) {
-        if (!vm.chatListInitialized && !pagedFillActive && conversation.messageNodes.isNotEmpty()) {
+    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
+    // 首屏尾页一到就立刻定位，不等后台补齐（否则切会话明显卡一下）；
+    // 补齐前置插入时由下面的 LaunchedEffect 补偿滚动，保持底部位置不跳。
+    LaunchedEffect(nodeId, conversation.messageNodes.size) {
+        if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
                 val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
                 if (index >= 0) {
                     chatListState.scrollToItem(index)
                 }
             } else {
-                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
             }
             vm.chatListInitialized = true
         }
+    }
+
+    // 后台逐批前置补齐时，LazyColumn 按 key 保持可见项但滚动 index 会漂移；
+    // 只要用户没有主动往上翻，就把滚动位置补回末尾，避免位置乱跳。
+    LaunchedEffect(conversation.messageNodes.firstOrNull()?.id, conversation.messageNodes.size) {
+        val state = chatListState
+        if (!vm.chatListInitialized || nodeId != null) return@LaunchedEffect
+        if (state.isScrollInProgress) return@LaunchedEffect
+        val lastVisible = state.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+        val total = conversation.messageNodes.size + 1 // + ScrollBottomKey
+        if (lastVisible.index < total - 3) return@LaunchedEffect // 用户已往上翻，不抢滚动
+        state.requestScrollToItem(total + 5)
     }
 
     when {

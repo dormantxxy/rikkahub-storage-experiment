@@ -95,6 +95,12 @@ class ConversationLogStore(
 
     fun exists(conversationId: String): Boolean = hasAnyData(conversationId)
 
+    /** 是否有未迁移的旧单文件（后台迁移用，避免每次切会话白跑） */
+    fun hasLegacy(conversationId: String): Boolean {
+        val legacy = legacyFileOf(conversationId)
+        return legacy.isFile && legacy.length() > 0L
+    }
+
     /**
      * 首屏快速加载：只读最后一页（可能再加前一页）即时得到一段结尾节点，
      * 返回 (尾段节点, 更早页数, 已读到的最早页索引, 文件总字节估计)。

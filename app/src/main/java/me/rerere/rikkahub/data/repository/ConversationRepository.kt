@@ -80,6 +80,9 @@ class ConversationRepository(
         return conversationEntityToConversation(entity, tail.first)
     }
 
+    /** 是否还有未迁移的旧单文件 jsonl（避免每次切会话白跑迁移） */
+    fun hasLegacyLog(conversationId: String): Boolean = logStore.hasLegacy(conversationId)
+
     /** 旧表是否已经清空；为空时跳过每次的旧表查询 */
     @Volatile private var legacyNodesCleared = false
 
@@ -706,12 +709,20 @@ class ConversationRepository(
         return applyFavorites(conversationId, tail.nodes) to state
     }
 
-    /** 后台补读一页并应用收藏标记 */
-    suspend fun loadMessageNodesOlderPage(conversationId: String, pageIndex: Int): List<MessageNode>? {
-        val part = runCatching { logStore.loadOlderPage(conversationId, pageIndex) }
-            .onFailure { Log.w(TAG, "loadMessageNodesOlderPage: failed for $conversationId p$pageIndex", it) }
-            .getOrNull() ?: return null
-        return applyFavorites(conversationId, part)
+    /** 后台按批补读更早的页（一次查询 favorites、一次发回，减少状态重组与 SQL 次数） */
+    suspend fun loadMessageNodesOlderBatch(
+        conversationId: String,
+        pageIndexes: List<Int>,
+    ): List<MessageNode> {
+        val out = ArrayList<MessageNode>()
+        for (page in pageIndexes) {
+            val part = runCatching { logStore.loadOlderPage(conversationId, page) }
+                .onFailure { Log.w(TAG, "loadMessageNodesOlderBatch: failed for $conversationId p$page", it) }
+                .getOrNull() ?: break
+            out.addAll(0, part)
+        }
+        if (out.isEmpty()) return emptyList()
+        return applyFavorites(conversationId, out)
     }
 
     /** 旧单文件迁移成分片（后台） */

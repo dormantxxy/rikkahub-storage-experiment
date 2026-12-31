@@ -23,7 +23,6 @@ private const val TAG = "MessageFileStore"
  */
 class MessageFileStore(
     private val rootDir: File,
-    
 ) {
     private val mutex = Mutex()
     /** 每个会话的排序后消息文件索引；避免每次读都列 656 个文件并正则排序 */

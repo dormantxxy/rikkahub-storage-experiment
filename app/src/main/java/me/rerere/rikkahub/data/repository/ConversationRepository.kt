@@ -10,6 +10,9 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -58,6 +61,7 @@ class ConversationRepository(
     companion object {
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
+        const val WINDOW_SIZE = 10
 
     }
 
@@ -125,7 +129,7 @@ class ConversationRepository(
     suspend fun loadTailWindow(conversationId: Uuid, limit: Int): Pair<List<MessageNode>, Int> {
         val id = conversationId.toString()
         val tail = messageFileStore.loadTail(id, limit)
-        return applyFavorites(conversationId, tail.nodes) to tail.startIndex
+        return applyFavorites(id, tail.nodes) to tail.startIndex
     }
 
     /** 按序号范围补齐全量（service 层需要完整列表时调用） */
@@ -134,10 +138,8 @@ class ConversationRepository(
         val nodes = if (messageFileStore.hasConversation(id)) {
             messageFileStore.loadAll(id)
         } else loadAllMessageNodes(id)
-        return applyFavorites(conversationId, nodes)
+        return applyFavorites(id, nodes)
     }
-
-    companion object { const val WINDOW_SIZE = 10 }
 
     /** 是否还有未迁移的旧单文件 jsonl（避免每次切会话白跑迁移） */
     fun hasLegacyLog(conversationId: String): Boolean = logStore.hasLegacy(conversationId)
@@ -413,7 +415,7 @@ class ConversationRepository(
     suspend fun getConversationById(uuid: Uuid): Conversation? {
         val entity = conversationDAO.getConversationById(uuid.toString())
         return if (entity != null) {
-            val nodes = loadMessageNodes(entity.id)
+            val nodes = loadAllMessageNodes(entity.id)
             conversationEntityToConversation(entity, nodes)
         } else {
             null
@@ -610,7 +612,7 @@ class ConversationRepository(
                 // 正文现在在 jsonl 里，不在事务里读；索引重建本来就是可重建的派生数据，
                 // 读到旧一点的内容最多就是下次保存时再修正一行
                 val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-                val nodes = loadMessageNodes(entity.id)
+                val nodes = loadAllMessageNodes(entity.id)
                 messageFtsManager.indexConversation(conversationEntityToConversation(entity, nodes))
                 onProgress(index + 1, total)
             }

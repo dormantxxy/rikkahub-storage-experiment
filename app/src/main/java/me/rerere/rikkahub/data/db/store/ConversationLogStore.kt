@@ -19,6 +19,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.str
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.io.File
 import java.io.FileOutputStream

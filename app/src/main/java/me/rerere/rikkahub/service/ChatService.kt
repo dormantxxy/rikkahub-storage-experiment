@@ -346,13 +346,13 @@ class ChatService(
 
     private suspend fun ensureInitialized(session: ConversationSession) {
         session.initialize(
-            load = {
-                val (conv, start) = conversationRepo.getConversationWithWindow(session.id)
-                    ?: return@ensureInitialized null
-                val bound = conv.bindConfig(settingsStore.awaitLoaded())
-                if (bound !== conv) conversationRepo.updateConversationConfig(bound)
-                session.setWindowStart(start)
-                bound
+            load = load@ {
+                val (conv0, start) = conversationRepo.getConversationWithWindow(session.id)
+                    ?: return@load null
+                val conv = conv0.bindConfig(settingsStore.awaitLoaded())
+                if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
+                session.windowStart = start
+                conv
             },
             create = { newConversation(session.id) },
         )
@@ -369,12 +369,12 @@ class ChatService(
     ): T = sessionManager.withSession(conversationId) { session ->
         session.initialize(
             load = {
-                val (conv, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: return@withLoadedSession null
-                val bound = conv.bindConfig(settingsStore.awaitLoaded())
-                if (bound !== conv) conversationRepo.updateConversationConfig(bound)
-                session.setWindowStart(start)
-                bound
+                val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                val conv = conv0.bindConfig(settingsStore.awaitLoaded())
+                if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
+                session.windowStart = start
+                conv
             },
             create = {
                 if (!createIfMissing) throw NotFoundException("Conversation not found")
@@ -620,12 +620,12 @@ class ChatService(
                     // 通知来自已经开始过的会话；会话刚被删除时不能重新创建
                     session.initialize(
                         load = {
-                val (conv, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: return@withLoadedSession null
-                val bound = conv.bindConfig(settingsStore.awaitLoaded())
-                if (bound !== conv) conversationRepo.updateConversationConfig(bound)
-                session.setWindowStart(start)
-                bound
+                val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
+                    ?: throw NotFoundException("Conversation not found")
+                val conv = conv0.bindConfig(settingsStore.awaitLoaded())
+                if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
+                session.windowStart = start
+                conv
             },
                         create = { throw NotFoundException("Conversation not found") },
                     )

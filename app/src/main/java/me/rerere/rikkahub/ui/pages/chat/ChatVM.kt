@@ -82,8 +82,19 @@ class ChatVM(
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
-    val pagedFillActive: StateFlow<Boolean> = chatService.getPagedFillActive(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
+    var loadingOlder by mutableStateOf(false)
+    val hasOlder: Boolean get() = chatService.getWindowStart(_conversationId) > 0
+
+    /** 上滑加载更早的 10 条 */
+    fun loadOlder() {
+        if (loadingOlder || !hasOlder) return
+        loadingOlder = true
+        viewModelScope.launch {
+            try { chatService.loadOlderNodes(_conversationId) }
+            finally { loadingOlder = false }
+        }
+    }
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()

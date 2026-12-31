@@ -120,6 +120,62 @@ class MessageFtsManager(private val database: AppDatabase) {
         }
     }
 
+    /** 窗口写增量索引：只更新 [nodes] 里的消息，不触碰窗口外已索引的行 */
+    suspend fun indexWindow(conversationId: String, nodes: List<me.rerere.rikkahub.data.model.MessageNode>) =
+        database.withTransaction {
+            val indexed = HashMap<String, IndexedMessage>()
+            val stale = mutableListOf<Long>()
+            db.query(
+                """
+                SELECT f.rowid, f.node_id, f.message_id, f.text
+                FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid
+                WHERE r.conversation_id = ?
+                """.trimIndent(),
+                arrayOf(conversationId)
+            ).use {
+                while (it.moveToNext()) {
+                    val row = IndexedMessage(it.getLong(0), it.getString(1), it.getString(3))
+                    if (indexed.putIfAbsent(it.getString(2), row) != null) stale.add(row.rowid)
+                }
+            }
+            val kept = HashSet<String>()
+            nodes.forEach { node ->
+                val nodeId = node.id.toString()
+                node.messages.forEach { message ->
+                    val msgId = message.id.toString()
+                    val text = message.extractFtsText()
+                    val existing = indexed[msgId]
+                    if (existing != null && existing.nodeId == nodeId && existing.text == text) {
+                        kept.add(msgId)
+                        return@forEach
+                    }
+                    existing?.let { stale.add(it.rowid) }
+                    if (text.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT INTO message_fts(text, node_id, message_id, conversation_id) VALUES (?, ?, ?, ?)",
+                            arrayOf(text, nodeId, msgId, conversationId)
+                        )
+                        db.execSQL(
+                            "INSERT OR REPLACE INTO message_fts_rowid(fts_rowid, conversation_id) VALUES (last_insert_rowid(), ?)",
+                            arrayOf(conversationId)
+                        )
+                        kept.add(msgId)
+                    }
+                }
+            }
+            // 窗口里引用过的 message_id 若这次没有有效文本（被删/清空），删掉旧索引行；
+            // 窗口外的索引行一律不动。
+            indexed.forEach { (msgId, row) ->
+                if (msgId !in kept && nodes.any { n -> n.messages.any { m -> m.id.toString() == msgId } }) {
+                    stale.add(row.rowid)
+                }
+            }
+            stale.distinct().forEach { rowid ->
+                db.execSQL("DELETE FROM message_fts WHERE rowid = ?", arrayOf(rowid))
+                db.execSQL("DELETE FROM message_fts_rowid WHERE fts_rowid = ?", arrayOf(rowid))
+            }
+        }
+
     suspend fun deleteConversation(conversationId: String) = database.withTransaction {
         db.execSQL(
             "DELETE FROM message_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid WHERE conversation_id = ?)",

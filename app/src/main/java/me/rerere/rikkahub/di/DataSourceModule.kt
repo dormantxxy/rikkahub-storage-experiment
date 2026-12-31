@@ -30,6 +30,7 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.store.ConversationLogStore
+import me.rerere.rikkahub.data.db.store.MessageFileStore
 import me.rerere.rikkahub.data.remote.ModelsDevUpdater
 import me.rerere.rikkahub.data.remote.RemoteFileStore
 import me.rerere.rikkahub.data.remote.RikkaHubAPI
@@ -149,6 +150,12 @@ val dataSourceModule = module {
     single {
         // 会话正文：每个会话一个 jsonl 文件，放在 filesDir/db/conversations 下
         ConversationLogStore(
+            rootDir = ConversationLogStore.defaultDir(get<Context>().filesDir),
+        )
+    }
+
+    single {
+        MessageFileStore(
             rootDir = ConversationLogStore.defaultDir(get<Context>().filesDir),
         )
     }

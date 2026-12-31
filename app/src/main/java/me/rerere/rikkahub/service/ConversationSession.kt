@@ -54,13 +54,83 @@ class ConversationSession(
     private val initializationMutex = Mutex()
     private val writeMutex = Mutex()
     /** 后台分页补齐任务；flush 前必须等它完成，避免用尾段当落库基准 */
-    var pagedFillJob: kotlinx.coroutines.Job? = null
     /** 后台分页补齐是否进行中；UI 等它结束再做首次滚动定位，避免前置插入导致位置乱跳 */
-    val pagedFillActive = kotlinx.coroutines.flow.MutableStateFlow(false)
 
     @Volatile
     var isInitialized = false
         private set
+    /** 内存 messageNodes[0] 对应的磁盘全局序号（UI 窗口模式） */
+    @Volatile
+    var windowStart: Int = 0
+        set(value) { field = value }
+
+    /** UI 上滑加载更早的 10 条：前置到内存窗口，全局序号前移 */
+    fun prependWindow(nodes: List<MessageNode>, startIndex: Int) {
+        if (nodes.isEmpty()) return
+        synchronized(this) {
+            val current = _state.value
+            val existingIds = current.messageNodes.mapTo(HashSet()) { it.id }
+            val add = nodes.filterNot { it.id in existingIds }
+            if (add.isEmpty()) return@synchronized
+            val updated = current.copy(messageNodes = add + current.messageNodes)
+            _state.value = updated
+            windowStart = startIndex
+            if (lastWritten === current) lastWritten = updated
+        }
+    }
+
+    /** 按需补齐内存里完整 messageNodes 的回调（由 ChatService 注入） */
+    private var fullNodesLoader: (suspend () -> List<MessageNode>)? = null
+    private val fullNodesMutex = Mutex()
+    @Volatile
+    private var fullNodesLoaded = false
+    val windowIsFull: Boolean get() = fullNodesLoaded
+
+    fun setFullNodesLoader(loader: suspend () -> List<MessageNode>) {
+        fullNodesLoader = loader
+    }
+
+    /** service 层任何需要完整 messageNodes 的入口先调用本方法；已全量则立即返回 */
+    suspend fun ensureFullNodes() {
+        if (fullNodesLoaded || !isInitialized) return
+        fullNodesMutex.withLock {
+            if (fullNodesLoaded) return
+            val loader = fullNodesLoader ?: return
+            val full = loader()
+            synchronized(this) {
+                val current = _state.value
+                _state.value = current.copy(messageNodes = full)
+                // 首屏窗口只是同一份内容的切片，不是用户修改：同步推进 lastWritten
+                if (lastWritten === current) lastWritten = _state.value
+            }
+            windowStart = 0
+            fullNodesLoaded = true
+        }
+    }
+
+    /** 按尾部若干条展开窗口，避免为小操作读全量 */
+    suspend fun ensureTailNodes(limit: Int) {
+        if (fullNodesLoaded || !isInitialized) return
+        fullNodesMutex.withLock {
+            if (fullNodesLoaded) return
+            val loader = tailNodesLoader ?: return
+            val (nodes, start) = loader(limit)
+            synchronized(this) {
+                val current = _state.value
+                if (nodes.size >= current.messageNodes.size && start <= windowStart) {
+                    val updated = current.copy(messageNodes = nodes)
+                    _state.value = updated
+                    windowStart = start
+                    if (lastWritten === current) lastWritten = updated
+                }
+            }
+        }
+    }
+
+    private var tailNodesLoader: (suspend (Int) -> Pair<List<MessageNode>, Int>)? = null
+    fun setTailNodesLoader(loader: suspend (Int) -> Pair<List<MessageNode>, Int>) {
+        tailNodesLoader = loader
+    }
 
     // 上次落库、加载或新建时的状态，内存还是这个实例就说明没有要落库的修改；只在 writeMutex 内修改
     private var lastWritten: Conversation = initial
@@ -100,28 +170,6 @@ class ConversationSession(
         }
     }
 
-    /**
-     * 后台分页补齐：把更早的页前置到当前内存列表。
-     * 只改 _state，不动 lastWritten —— 补齐不是用户修改，不能触发落库。
-     * 补齐期间若用户已开始编辑/生成，则用 id 去重合并，绝不覆盖尾部新消息。
-     */
-    fun prependLoadedNodes(earlier: List<MessageNode>) {
-        if (earlier.isEmpty()) return
-        synchronized(this) {
-            val current = _state.value
-            val existingIds = current.messageNodes.mapTo(HashSet()) { it.id }
-            val add = earlier.filterNot { it.id in existingIds }
-            if (add.isEmpty()) return@synchronized
-            val updated = current.copy(messageNodes = add + current.messageNodes)
-            _state.value = updated
-            // 补齐只是把盘上更早的页读进内存，不代表用户改了内容：
-            // 若 lastWritten 还是尾段，下一次 flush 会误判成「列表结构大改」而全量重写 14MB。
-            // 在补齐过程中只有 lastWritten 尚未被用户修改时才同步推进；
-            // 若用户已改过（lastWritten !== current），保持原样让 flush 正常算 diff。
-            if (lastWritten === current) lastWritten = updated
-        }
-    }
-
     /** 在最新状态上修改会话，只改内存；需要落库时之后调用 [flush] */
     fun update(transform: (Conversation) -> Conversation): Conversation = checkNotNull(tryUpdate(transform))
 
@@ -141,7 +189,6 @@ class ConversationSession(
      */
     suspend fun flush(durable: Boolean = true): Conversation {
         if (!isInitialized) return state.value
-        pagedFillJob?.join()
         return writeMutex.withLock {
             val latest = state.value
             if (latest === lastWritten) return@withLock latest
@@ -342,8 +389,7 @@ class ConversationSession(
                 try {
                     // 离开 5 秒回收前若后台分页补齐还没跑完，先等它结束：
                     // 否则 flush 会把「尾段+半截前置」当权威列表，退回全量快照覆盖磁盘上完整的分片
-                    pagedFillJob?.join()
-                    if (existsInDatabase) flush()
+                                if (existsInDatabase) flush()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -361,19 +407,9 @@ class ConversationSession(
     }
 
     @Synchronized
-    /** 切走时主动停止补齐（不等 5 秒空闲回收） */
-    fun cancelPagedFill() {
-        pagedFillJob?.cancel()
-        pagedFillJob = null
-        pagedFillActive.value = false
-    }
-
     fun cleanup() {
         _generationJob.value = null
         cancelJobs()
-        pagedFillJob?.cancel()
-        pagedFillJob = null
-        pagedFillActive.value = false
         idleCheckJob?.cancel()
         idleCheckJob = null
     }

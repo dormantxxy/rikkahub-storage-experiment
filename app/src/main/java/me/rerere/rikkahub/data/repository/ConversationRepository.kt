@@ -31,6 +31,7 @@ import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.db.store.ConversationLogStore
+import me.rerere.rikkahub.data.db.store.MessageFileStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
@@ -52,6 +53,7 @@ class ConversationRepository(
     private val messageFtsManager: MessageFtsManager,
     private val appScope: AppScope,
     private val logStore: ConversationLogStore,
+    private val messageFileStore: MessageFileStore,
 ) {
     companion object {
         private const val PAGE_SIZE = 20
@@ -73,12 +75,69 @@ class ConversationRepository(
         return false
     }
 
-    /** 首屏专用：读会话元数据 + 尾页节点，不读全量正文 */
-    suspend fun getConversationWithTailNodes(conversationId: Uuid): Conversation? {
-        val entity = conversationDAO.getConversationById(conversationId.toString()) ?: return null
-        val tail = loadMessageNodesTailWithState(conversationId.toString()) ?: return null
-        return conversationEntityToConversation(entity, tail.first)
+    /** 首屏读会话元数据 + 尾 10 条节点（DAO / favorites / 文件读并发） */
+    suspend fun getConversationWithWindow(conversationId: Uuid): Pair<Conversation, Int>? {
+        val id = conversationId.toString()
+        return kotlinx.coroutines.coroutineScope {
+            val entityDeferred = async(Dispatchers.IO) { conversationDAO.getConversationById(id) }
+            val favDeferred = async(Dispatchers.IO) { favoriteDAO.getFavoriteNodeIdsOfConversation(id) }
+            val tailDeferred = async(Dispatchers.IO) { messageFileStore.loadTail(id, WINDOW_SIZE) }
+            val entity = entityDeferred.await() ?: return@coroutineScope null
+            var (nodes, start) = tailDeferred.await().let { it.nodes to it.startIndex }
+            if (nodes.isEmpty()) {
+                // 旧分片会话：首次读时迁移成一消息一文件，再取尾 10 条
+                val legacy = loadAllMessageNodes(id)
+                if (legacy.isNotEmpty()) {
+                    messageFileStore.writeAll(id, legacy, durable = true)
+                    val from = (legacy.size - WINDOW_SIZE).coerceAtLeast(0)
+                    nodes = legacy.subList(from, legacy.size)
+                    start = from
+                }
+            }
+            val favIds = favDeferred.await().mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }.toSet()
+            val marked = if (favIds.isEmpty() && nodes.none { it.isFavorite }) nodes
+            else nodes.map { node ->
+                val fav = node.id in favIds
+                if (node.isFavorite == fav) node else node.copy(isFavorite = fav)
+            }
+            conversationEntityToConversation(entity, marked) to start
+        }
     }
+
+    /** 向上翻页：读更早的 10 条（文件读与 favorites 并发） */
+    suspend fun loadOlderNodes(conversationId: Uuid, endExclusive: Int): MessageFileStore.LoadedOlder {
+        val id = conversationId.toString()
+        return coroutineScope {
+            val loadedDeferred = async(Dispatchers.IO) { messageFileStore.loadOlder(id, endExclusive, WINDOW_SIZE) }
+            val favDeferred = async(Dispatchers.IO) { favoriteDAO.getFavoriteNodeIdsOfConversation(id) }
+            val loaded = loadedDeferred.await()
+            val favIds = favDeferred.await().mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }.toSet()
+            val marked = if (favIds.isEmpty() && loaded.nodes.none { it.isFavorite }) loaded.nodes
+            else loaded.nodes.map { node ->
+                val fav = node.id in favIds
+                if (node.isFavorite == fav) node else node.copy(isFavorite = fav)
+            }
+            loaded.copy(nodes = marked)
+        }
+    }
+
+    /** 读尾 [limit] 条及其全局起始序号 */
+    suspend fun loadTailWindow(conversationId: Uuid, limit: Int): Pair<List<MessageNode>, Int> {
+        val id = conversationId.toString()
+        val tail = messageFileStore.loadTail(id, limit)
+        return applyFavorites(conversationId, tail.nodes) to tail.startIndex
+    }
+
+    /** 按序号范围补齐全量（service 层需要完整列表时调用） */
+    suspend fun loadAllNodesFromFiles(conversationId: Uuid): List<MessageNode> {
+        val id = conversationId.toString()
+        val nodes = if (messageFileStore.hasConversation(id)) {
+            messageFileStore.loadAll(id)
+        } else loadAllMessageNodes(id)
+        return applyFavorites(conversationId, nodes)
+    }
+
+    companion object { const val WINDOW_SIZE = 10 }
 
     /** 是否还有未迁移的旧单文件 jsonl（避免每次切会话白跑迁移） */
     fun hasLegacyLog(conversationId: String): Boolean = logStore.hasLegacy(conversationId)
@@ -443,32 +502,31 @@ class ConversationRepository(
             )
         }
         // 正文写 jsonl：新会话直接写全量快照，不再往 message_node 表里塞几十 KB
-        logStore.writeSnapshot(id, conversation.messageNodes)
+        messageFileStore.writeAll(id, conversation.messageNodes, durable = true)
         withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
     }
 
-    suspend fun updateConversation(conversation: Conversation, durable: Boolean = true) {
+    /** 只更新窗口覆盖的磁盘消息文件，不动未加载的更早/更晚节点 */
+    suspend fun updateConversationWindow(
+        conversation: Conversation,
+        startIndex: Int,
+        durable: Boolean = true,
+        fullRewrite: Boolean = false,
+    ) {
         val id = conversation.id.toString()
-        // 只更新会话元数据行；正文的变动由下面的增量日志表达，不再删了重建
         database.withTransaction {
-            conversationDAO.update(
-                conversationToConversationEntity(conversation)
-            )
+            conversationDAO.update(conversationToConversationEntity(conversation))
         }
-        val previous = null
-        // 首次写这个会话（或者进程重启后的第一次）不知道之前是什么样，直接写一份快照对齐
-        logStore.appendDiff(
-            conversationId = id,
-            previous = previous,
-            current = conversation.messageNodes,
-            durable = durable,
-        )
-        runCatching { logStore.compactIfNeeded(id, conversation.messageNodes) }
-            .onFailure { Log.w(TAG, "updateConversation: compact failed for $id", it) }
-        // durable=false 是生成中途的 checkpoint，此时不改搜索索引（代价太大，而且半成品没人搜）。
-        // 生成结束时 finishGeneration 会以 durable=true 再写一次，那时自然补上索引
+        if (!messageFileStore.syncWindow(id, startIndex, conversation.messageNodes, durable, fullRewrite)) {
+            // 结构变化（删除/重排）退回一消息一文件整份重写
+            messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
+        }
         if (durable) {
-            withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
+            if (fullRewrite) {
+                withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
+            } else {
+                withIndexRecovery(Unit) { messageFtsManager.indexWindow(id, conversation.messageNodes) }
+            }
         }
     }
 
@@ -690,41 +748,6 @@ class ConversationRepository(
         return applyFavorites(conversationId, tail.nodes)
     }
 
-    /** 分页补齐状态：从哪个页往前读、总页数 */
-    data class PagedTailState(
-        val earliestLoadedPage: Int,
-        val totalPages: Int,
-        val fromLegacy: Boolean = false,
-    )
-
-    suspend fun loadMessageNodesTailWithState(conversationId: String): Pair<List<MessageNode>, PagedTailState>? {
-        val tail = runCatching { logStore.loadTail(conversationId, maxPages = 1) }
-            .onFailure { Log.w(TAG, "loadMessageNodesTail: failed for $conversationId", it) }
-            .getOrNull() ?: return null
-        val state = PagedTailState(
-            earliestLoadedPage = tail.earliestLoadedPage,
-            totalPages = tail.olderPages + 1,
-            fromLegacy = tail.fromLegacy,
-        )
-        return applyFavorites(conversationId, tail.nodes) to state
-    }
-
-    /** 后台按批补读更早的页（一次查询 favorites、一次发回，减少状态重组与 SQL 次数） */
-    suspend fun loadMessageNodesOlderBatch(
-        conversationId: String,
-        pageIndexes: List<Int>,
-    ): List<MessageNode> {
-        val out = ArrayList<MessageNode>()
-        for (page in pageIndexes) {
-            val part = runCatching { logStore.loadOlderPage(conversationId, page) }
-                .onFailure { Log.w(TAG, "loadMessageNodesOlderBatch: failed for $conversationId p$page", it) }
-                .getOrNull() ?: break
-            out.addAll(0, part)
-        }
-        if (out.isEmpty()) return emptyList()
-        return applyFavorites(conversationId, out)
-    }
-
     /** 旧单文件迁移成分片（后台） */
     suspend fun migrateLegacyLog(conversationId: String): Boolean =
         runCatching { logStore.migrateLegacyToPaged(conversationId) }
@@ -732,7 +755,7 @@ class ConversationRepository(
             .getOrDefault(false)
 
     /** 全量加载（索引/搜索/统计等非 UI 路径） */
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
+    private suspend fun loadAllMessageNodes(conversationId: String): List<MessageNode> {
         val fromLog = runCatching { logStore.load(conversationId) }
             .onFailure { Log.w(TAG, "loadMessageNodes: jsonl load failed for $conversationId", it) }
             .getOrNull()

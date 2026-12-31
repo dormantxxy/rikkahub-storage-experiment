@@ -119,7 +119,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
 
     val setting by vm.settings.collectAsStateWithLifecycle()
     val conversation by vm.conversation.collectAsStateWithLifecycle()
-    val pagedFillActive by vm.pagedFillActive.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -136,6 +135,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
     }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    // 抽屉动画期间不让会话状态变化触发 ChatPage 整层重组、把 drawerContent 全量重算
+    val drawerCurrent = androidx.compose.runtime.rememberUpdatedState(conversation)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
@@ -177,15 +178,17 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
     }
 
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
-    // 首屏尾页一到立刻按当前列表末尾定位（LazyColumn 会 clamp 到当前列表末尾），
-    // 不等后台补齐，切会话不卡；补齐完成瞬间（pagedFillActive true→false）再对齐真正的末尾。
-    LaunchedEffect(nodeId, conversation.messageNodes.size) {
-        if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
+    // 会话已一次性全量加载，列表一次成型；只在切会话 id 时定位一次末尾（或深链节点）。
+    // 不把 messageNodes.size 放进 key：生成中追加新消息时不能把用户拽回底部。
+    LaunchedEffect(id, nodeId) {
+        vm.chatListInitialized = false
+        while (!vm.chatListInitialized && conversation.messageNodes.isEmpty()) {
+            kotlinx.coroutines.delay(16)
+        }
+        if (conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
                 val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
-                if (index >= 0) {
-                    chatListState.scrollToItem(index)
-                }
+                if (index >= 0) chatListState.scrollToItem(index)
             } else {
                 chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
             }
@@ -193,24 +196,19 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
         }
     }
 
-    // 后台补齐把更早的页前置插入，滚动 index 会漂移；补齐完成瞬间对齐一次：
-    // - 深链（nodeId）：前置插入后 index 已漂移，按 key 重找 index 再定位
-    // - 普通打开：对齐末尾；用户已在补齐期间往上翻（正在滚动或不在底部）则不抢
-    LaunchedEffect(pagedFillActive) {
-        if (pagedFillActive) return@LaunchedEffect
-        if (!vm.chatListInitialized) return@LaunchedEffect
-        if (nodeId != null) {
-            val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
-            if (index >= 0) chatListState.scrollToItem(index)
-            return@LaunchedEffect
+    // 上滑前插 10 条会改变后续项 index；记住当前首个可见消息的 id，
+    // 前插完成后按 id 找新 index 回滚，用户看到的内容不跳。
+    val topAnchor = remember(id) { mutableStateOf<Pair<Uuid, Int>?>(null) }
+    LaunchedEffect(chatListState.isScrollInProgress) {
+        if (!chatListState.isScrollInProgress && vm.chatListInitialized) {
+            val first = chatListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Uuid }
+            if (first != null) topAnchor.value = (first.key as Uuid) to first.offset
         }
-        if (chatListState.isScrollInProgress) return@LaunchedEffect
-        val info = chatListState.layoutInfo
-        val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
-        val total = conversation.messageNodes.size + 1 // + ScrollBottomKey
-        // 用户已经往上翻过（末尾不在屏上）就不拽回去
-        if (lastVisible.index < total - 3) return@LaunchedEffect
-        chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
+    }
+    LaunchedEffect(conversation.messageNodes.firstOrNull()?.id) {
+        val (anchor, offset) = topAnchor.value ?: return@LaunchedEffect
+        val index = conversation.messageNodes.indexOfFirst { it.id == anchor }
+        if (index >= 0) chatListState.scrollToItem(index, scrollOffset = offset)
     }
 
     when {
@@ -242,7 +240,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
-                        current = conversation,
+                        current = drawerCurrent.value,
                         vm = vm,
                         settings = setting
                     )
@@ -275,7 +273,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
-                        current = conversation,
+                        current = drawerCurrent.value,
                         vm = vm,
                         settings = setting
                     )
@@ -497,6 +495,8 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
+                onLoadOlder = vm::loadOlder,
+                hasOlder = vm.hasOlder,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,

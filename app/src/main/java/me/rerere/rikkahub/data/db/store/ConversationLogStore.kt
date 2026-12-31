@@ -999,6 +999,32 @@ class ConversationLogStore(
         private const val PAGE_TARGET_BYTES = 32 * 1024
         private const val PAGE_MAX_BYTES = 64 * 1024
 
+        /** 单节点编码（一消息一文件用） */
+        fun encodeSingleNode(node: MessageNode, json: kotlinx.serialization.json.Json): String = buildJsonObject {
+            put("k", "n")
+            put("id", node.id.toString())
+            put("s", node.selectIndex)
+            put("m", buildJsonArray {
+                node.messages.forEach { add(json.encodeToJsonElement(UIMessage.serializer(), it)) }
+            })
+        }.toString()
+
+        /** 从单节点文件解出唯一 MessageNode */
+        fun decodeSingleNode(lines: List<String>, json: kotlinx.serialization.json.Json): MessageNode? {
+            for (raw in lines) {
+                val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: continue
+                if (obj["k"]?.jsonPrimitive?.content != "n") continue
+                val id = obj.str("id") ?: return null
+                val select = obj["s"]?.jsonPrimitive?.intOrNull ?: 0
+                val messages = obj["m"]?.jsonArray?.mapNotNull { item ->
+                    runCatching { json.decodeFromJsonElement(UIMessage.serializer(), item) }.getOrNull()
+                } ?: return null
+                if (messages.isEmpty()) return null
+                return MessageNode(Uuid.parse(id), messages, select)
+            }
+            return null
+        }
+
         /** 目录位置：<filesDir>/db/conversations */
         fun defaultDir(filesDir: File): File = File(File(filesDir, "db"), "conversations")
     }

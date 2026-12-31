@@ -1,0 +1,202 @@
+package me.rerere.rikkahub.data.db.store
+
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.data.model.MessageNode
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.uuid.Uuid
+
+private const val TAG = "MessageFileStore"
+
+/**
+ * 一消息一文件存储：每个 MessageNode 一个 .jsonl 文件，文件名按单调序号排序，
+ * 文件名里带 node id，便于按序号范围读 10 条、按 id 定位。
+ *
+ * 文件内格式与 ConversationLogStore 一致（h 头 + n/r/u/a/s/t/i/d 行），
+ * 单节点文件只含一条节点记录，因此用 ConversationLogStore 的 replay 即可解析。
+ */
+class MessageFileStore(
+    private val rootDir: File,
+    
+) {
+    private val mutex = Mutex()
+    /** 每个会话的排序后消息文件索引；避免每次读都列 656 个文件并正则排序 */
+    private val indexCache = HashMap<String, List<File>>()
+
+    private fun dirOf(conversationId: String): File = File(rootDir, conversationId, "m")
+
+    /** 按序号升序排列所有消息文件（命中缓存时 0 次列目录） */
+    private fun filesOf(conversationId: String): List<File> {
+        indexCache[conversationId]?.let { return it }
+        val files = dirOf(conversationId)
+            .listFiles { f -> f.isFile && f.name.matches(Regex("m\\d{6}_[0-9a-f-]+\\.jsonl")) }
+            .orEmpty()
+            .sortedBy { it.name }
+        indexCache[conversationId] = files
+        return files
+    }
+
+    private fun invalidateIndex(conversationId: String) {
+        indexCache.remove(conversationId)
+    }
+
+    /** 按消息 id 直接定位单个文件（只列一次目录，读 1 个文件） */
+    suspend fun loadById(conversationId: String, nodeId: Uuid): MessageNode? =
+        withContext(Dispatchers.IO) {
+            val file = mutex.withLock {
+                filesOf(conversationId).firstOrNull { it.name.endsWith("_$nodeId.jsonl") }
+            } ?: return@withContext null
+            readOne(file)
+        }
+
+    /** 读最后 [limit] 条之外的更早窗口，不缓存全量 */
+    suspend fun loadRange(conversationId: String, from: Int, to: Int): List<MessageNode> =
+        withContext(Dispatchers.IO) {
+            val slice = mutex.withLock {
+                val files = filesOf(conversationId)
+                files.subList(from.coerceIn(0, files.size), to.coerceIn(0, files.size))
+            }
+            slice.map { async { readOne(it) } }.mapNotNull { it.await() }
+        }
+
+    private fun fileOf(conversationId: String, seq: Int, nodeId: Uuid): File =
+        File(dirOf(conversationId), "m%06d_%s.jsonl".format(seq, nodeId.toString()))
+
+    fun count(conversationId: String): Int = filesOf(conversationId).size
+
+    fun hasConversation(conversationId: String): Boolean = count(conversationId) > 0
+
+    data class TailLoaded(val nodes: List<MessageNode>, val startIndex: Int)
+
+    /** 读取最后 [limit] 个节点及其全局起始序号（并行读文件） */
+    suspend fun loadTail(conversationId: String, limit: Int = 10): TailLoaded =
+        withContext(Dispatchers.IO) {
+            val files = mutex.withLock {
+                val all = filesOf(conversationId)
+                if (all.isEmpty()) return@withContext TailLoaded(emptyList(), 0)
+                val from = (all.size - limit).coerceAtLeast(0)
+                all.subList(from, all.size) to from
+            }
+            val (tail, from) = files
+            TailLoaded(tail.map { async { readOne(it) } }.mapNotNull { it.await() }, from)
+        }
+
+    /** 读取从 [endExclusive] 往前的 [limit] 个节点；返回空表示已到头 */
+    suspend fun loadOlder(conversationId: String, endExclusive: Int, limit: Int = 10): LoadedOlder =
+        withContext(Dispatchers.IO) {
+            val (slice, from, reachedTop) = mutex.withLock {
+                val files = filesOf(conversationId)
+                val end = endExclusive.coerceIn(0, files.size)
+                val from = (end - limit).coerceAtLeast(0)
+                if (from == end) return@withContext LoadedOlder(emptyList(), 0, true)
+                Triple(files.subList(from, end), from, from == 0)
+            }
+            val nodes = slice.map { async { readOne(it) } }.mapNotNull { it.await() }
+            LoadedOlder(nodes, from, reachedTop)
+        }
+
+    data class LoadedOlder(
+        val nodes: List<MessageNode>,
+        val nextStart: Int,
+        val reachedTop: Boolean,
+    )
+
+    /** 全量读（生成上下文/压缩用）：目录索引缓存 + 并行解码 */
+    suspend fun loadAll(conversationId: String): List<MessageNode> =
+        withContext(Dispatchers.IO) {
+            val files = mutex.withLock { filesOf(conversationId) }
+            files.map { async { readOne(it) } }.mapNotNull { it.await() }
+        }
+
+    /**
+     * 根据 previous/current 的差异只重写变动的节点文件。
+     * 返回 true 表示已成功按一消息一文件落盘；false 表示差异无法按单节点表达，
+     * 调用方退回整份快照写。
+     */
+    /**
+     * 按文件名里的 node id 对齐当前列表：只重写内容变化的节点文件，
+     * 新增节点写新文件，删除/重排时退回 false（由调用方整份重写）。
+     */
+    /** 写一段窗口（[startIndex] 起的节点），只改这一段的文件，不动更早/更晚的磁盘文件 */
+    suspend fun syncWindow(
+        conversationId: String,
+        startIndex: Int,
+        nodes: List<MessageNode>,
+        durable: Boolean,
+        fullRewrite: Boolean = false,
+    ): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val dir = dirOf(conversationId)
+            if (!dir.exists() && !dir.mkdirs()) return@withLock false
+            if (nodes.isEmpty()) {
+                if (fullRewrite) {
+                    filesOf(conversationId).forEach { runCatching { it.delete() } }
+                    invalidateIndex(conversationId)
+                }
+                return@withLock true
+            }
+            for (offset in nodes.indices) {
+                val i = startIndex + offset
+                val node = nodes[offset]
+                val encoded = ConversationLogStore.encodeSingleNode(node, JsonInstant)
+                val out = fileOf(conversationId, i, node.id)
+                val content = "h\n" + encoded + "\n"
+                val existing = runCatching { out.readBytes() }.getOrNull()?.toString(Charsets.UTF_8)
+                if (existing == content) continue
+                // 同一序号若存在旧 id 文件（分支切换），先删旧文件
+                dir.listFiles { f -> f.isFile && f.name.startsWith("m%06d_".format(i)) && f != out }
+                    ?.forEach { runCatching { it.delete() } }
+                FileOutputStream(out, false).use { f ->
+                    f.write(content.toByteArray(Charsets.UTF_8))
+                    f.flush()
+                    if (durable) runCatching { f.fd.sync() }
+                }
+            }
+            true
+        }
+    }
+
+    /** 整份重写为一消息一文件（迁移/全量快照） */
+    suspend fun writeAll(conversationId: String, nodes: List<MessageNode>, durable: Boolean) =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val dir = dirOf(conversationId)
+                val tmp = File(rootDir, "$conversationId.messages.tmp")
+                if (tmp.exists()) runCatching { tmp.deleteRecursively() }
+                if (!tmp.mkdirs()) {
+                    Log.e(TAG, "writeAll: cannot create $tmp")
+                    return@withLock
+                }
+                nodes.forEachIndexed { i, node ->
+                    val encoded = ConversationLogStore.encodeSingleNode(node, JsonInstant)
+                    val out = File(tmp, "m%06d_%s.jsonl".format(i, node.id.toString()))
+                    FileOutputStream(out, false).use { f ->
+                        f.write(("h\n" + encoded + "\n").toByteArray(Charsets.UTF_8))
+                        if (durable) runCatching { f.fd.sync() }
+                    }
+                }
+                val old = dirOf(conversationId)
+                if (old.exists()) runCatching { old.deleteRecursively() }
+                if (tmp.renameTo(old)) invalidateIndex(conversationId)
+            }
+        }
+
+    suspend fun deleteConversation(conversationId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            runCatching { File(rootDir, conversationId).deleteRecursively() }
+            invalidateIndex(conversationId)
+        }
+    }
+
+    private fun readOne(file: File): MessageNode? {
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        val lines = bytes.toString(Charsets.UTF_8).lineSequence().filter { it.isNotBlank() }.toList()
+        return ConversationLogStore.decodeSingleNode(lines, JsonInstant)
+    }
+}

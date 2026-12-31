@@ -29,21 +29,28 @@ import kotlin.uuid.Uuid
 private const val TAG = "ConversationLogStore"
 
 /**
- * 会话正文的存储：每个会话一个 `<id>.jsonl` 文件，明文 JSON，一行一条日志记录，只追加。
+ * 会话正文的存储：每个会话一个目录 `<id>/`，目录内是按 ~32KB 分片的 jsonl 页
+ * `p0000.jsonl`、`p0001.jsonl`...，每页自包含一批完整节点，可直接单独重放。
  *
- * 顺序不靠下标：节点在列表里的位置由日志重放决定（插入记录决定插在哪、删除记录直接移除），
- * 所以删掉中间一个节点只需要追加一行删除记录，后面的节点一个字节都不用动。
+ * 为什么分页：真机一个大会话 10-14MB 原本是单行全量快照，切进去必须一次性读入 +
+ * JSON 解析整个文件和 28MB 节点树，冷启动/切会话卡好几秒。按 32KB 分片后：
+ * - 首帧只从最后一页往前读 1-2 页（~30-60KB，占全量 <1%），立刻出 UI；
+ * - 剩余页后台逐页往前补齐到同一个会话列表，无需额外缓存；
+ * - 单节点可能超过 32KB（真机最大约 956KB），允许该节点独占一页，故不会出现 1MB 以上文件。
  *
- * 记录类型（`k` 字段）：
- * - `h` 文件头：`v` 格式版本
- * - `f` 全量快照：`n` 节点数组（结构大改时用）
- * - `n` 末尾追加节点：`id` `s`(选中下标) `m`(消息数组)
- * - `a` 节点内追加候选消息：`id` `mi`(消息下标) `m`(单条消息) `s`(新选中下标)
+ * 分片行类型（每页第一行是 `h` 头，其余行都是完整节点或增量记录）：
+ * - `h` 页头：`v` 格式版本，`p` 页码，`c` 是否还有更早的页
+ * - `f` 页内全量节点数组：`n`（用于单页压紧或首次写入）
+ * - `n`/`r` 完整节点：`id` `s` `m`
+ * - `a` 节点内追加候选：`id` `mi`(消息下标) `m`(单条消息) `s`(新选中下标)
  * - `u` 替换节点内某条消息：`id` `mi` `m`
  * - `s` 切换选中分支：`id` `s`
  * - `d` 删除节点：`id`
  * - `t` 截断到某节点（含）之后：`id`
  * - `i` 在指定节点之后插入：`id` `after` `s` `m`
+ *
+ * 兼容旧格式：如果 `<id>.jsonl` 存在（单文件全量日志），读它、按 32KB 重切成目录分片，
+ * 确认成功后再删旧单文件。旧单文件在迁移完成前始终是权威，任何失败都不删。
  */
 class ConversationLogStore(
     private val rootDir: File,
@@ -56,95 +63,268 @@ class ConversationLogStore(
     private fun lockOf(conversationId: String): Mutex =
         conversationLocks.getOrPut(conversationId) { Mutex() }
 
-    private fun fileOf(conversationId: String): File = File(rootDir, "$conversationId.jsonl")
+    private fun dirOf(conversationId: String): File = File(rootDir, conversationId)
+    private fun legacyFileOf(conversationId: String): File = File(rootDir, "$conversationId.jsonl")
+    private fun pageOf(conversationId: String, index: Int): File =
+        File(dirOf(conversationId), "p%04d.jsonl".format(index))
 
-    fun exists(conversationId: String): Boolean {
-        val file = fileOf(conversationId)
-        return file.isFile && file.length() > 0
+    /** 当前会话的分片目录（或旧单文件）是否存在且非空 */
+    private fun hasAnyData(conversationId: String): Boolean {
+        val dir = dirOf(conversationId)
+        if (dir.isDirectory && dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty().isNotEmpty()) {
+            return true
+        }
+        val legacy = legacyFileOf(conversationId)
+        return legacy.isFile && legacy.length() > 0L
     }
 
+    /** 按页码升序排列当前会话的所有分片 */
+    private fun sortedPages(conversationId: String): List<File> =
+        dirOf(conversationId).listFiles { f -> f.isFile && f.name.matches(Regex("p\\d{4}\\.jsonl")) }
+            .orEmpty()
+            .sortedBy { it.name }
+
+    /** 最后一页的页码；没有分片返回 -1 */
+    private fun lastPageIndex(conversationId: String): Int =
+        sortedPages(conversationId).lastOrNull()?.name
+            ?.removePrefix("p")?.removeSuffix(".jsonl")?.toIntOrNull() ?: -1
+
+    /** 从文件名解析页码 */
+    private fun pageIndexOf(file: File): Int =
+        file.name.removePrefix("p").removeSuffix(".jsonl").toIntOrNull() ?: -1
+
+    fun exists(conversationId: String): Boolean = hasAnyData(conversationId)
+
     /**
-     * 读取并重放整个会话。文件不存在返回 null（调用方据此走旧数据路径）。
-     * 末尾不完整的行（进程被杀时写了半行）会被丢弃并就地截断，避免下次继续追加到残行后面。
+     * 首屏快速加载：只读最后一页（可能再加前一页）即时得到一段结尾节点，
+     * 返回 (尾段节点, 更早页数, 已读到的最早页索引, 文件总字节估计)。
+     *
+     * 页内行按从头到尾重放；页与页之间是按时间正序追加的，所以尾段节点顺序天然正确。
+     * 如果只有旧单文件，则回退用旧格式全量加载（迁移随后在后台做）。
      */
-    suspend fun load(conversationId: String): List<MessageNode>? = withContext(Dispatchers.IO) {
-        val file = fileOf(conversationId)
-        if (!file.isFile) return@withContext null
+    suspend fun loadTail(conversationId: String, maxPages: Int = 2): TailLoaded? = withContext(Dispatchers.IO) {
         lockOf(conversationId).withLock {
-            val bytes = try {
-                file.readBytes()
-            } catch (e: Exception) {
-                Log.e(TAG, "load: cannot read $conversationId", e)
-                return@withLock null
-            }
-            if (bytes.isEmpty()) return@withLock null
-            val parsed = parseLines(bytes)
-            parsed.truncatedAt?.let { keep ->
-                // 丢掉残行，把文件收缩回最后一个完整行，免得下次 append 接在半条记录后面
-                runCatching {
-                    RandomAccessFile(file, "rw").use { raf -> raf.setLength(keep) }
-                }.onFailure { Log.w(TAG, "load: truncate tail failed for $conversationId", it) }
-            }
-            // 文件存在且有头行就说明这个会话的正文已经以 jsonl 为准（哪怕里面是0个节点）；
-            // 返回空列表而不是 null，调用方才不会又去旧表里找。
-            // 只有文件根本没写成（没有头行）才返回 null，让调用方回退读旧数据。
-            if (parsed.lines.isEmpty()) return@withLock null
-            replay(parsed.lines)
+            loadTailLocked(conversationId, maxPages)
         }
     }
 
+    data class TailLoaded(
+        val nodes: List<MessageNode>,
+        /** 还有多少页在已读页之前；0 表示已经全部加载完 */
+        val olderPages: Int,
+        /** 已读到的最早页索引，后台加载从这里往前取 */
+        val earliestLoadedPage: Int,
+        /** 这个会话所有页加起来的字节数，仅用于统计 */
+        val totalBytes: Long,
+        /** true 表示读自旧单文件，需要后台迁移 */
+        val fromLegacy: Boolean = false,
+    )
+
+    private fun loadTailLocked(conversationId: String, maxPages: Int): TailLoaded? {
+        if (!hasAnyData(conversationId)) return null
+        val legacy = legacyFileOf(conversationId)
+        if (legacy.isFile && legacy.length() > 0L && sortedPages(conversationId).isEmpty()) {
+            val bytes = runCatching { legacy.readBytes() }.getOrNull() ?: return null
+            if (bytes.isEmpty()) return null
+            val parsed = parseLines(bytes)
+            truncateTailIfNeeded(legacy, parsed.truncatedAt)
+            if (parsed.lines.isEmpty()) return null
+            return TailLoaded(replay(parsed.lines), 0, 0, legacy.length(), fromLegacy = true)
+        }
+        val pages = sortedPages(conversationId)
+        if (pages.isEmpty()) return null
+        val totalBytes = pages.sumOf { it.length() }
+        val from = (pages.size - maxPages).coerceAtLeast(0)
+        val nodes = ArrayList<MessageNode>()
+        for (i in from until pages.size) {
+            val bytes = runCatching { pages[i].readBytes() }.getOrNull() ?: continue
+            val parsed = parseLines(bytes)
+            truncateTailIfNeeded(pages[i], parsed.truncatedAt)
+            if (parsed.lines.isEmpty()) continue
+            // 每页自带 h 头；f 行清空并重置本页状态，不会受前面页影响
+            replayInto(parsed.lines, nodes)
+        }
+        return TailLoaded(nodes, from, from, totalBytes)
+    }
+
     /**
-     * 覆盖写入：用一条 `f` 全量快照重写整个文件（先写临时文件再原子替换）。
-     * 调用方手里的节点列表是唯一权威状态时用这个（内存会话落库）。
+     * 后台补读一页（由调用方从 earliestLoadedPage-1 递减调用，返回前置节点）。
+     * 返回 null 表示已经到头或读失败；页码不存在也安全返回 null。
      */
+    suspend fun loadOlderPage(conversationId: String, pageIndex: Int): List<MessageNode>? =
+        withContext(Dispatchers.IO) {
+            lockOf(conversationId).withLock {
+                val file = pageOf(conversationId, pageIndex)
+                if (!file.isFile) return@withLock null
+                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock null
+                val parsed = parseLines(bytes)
+                truncateTailIfNeeded(file, parsed.truncatedAt)
+                if (parsed.lines.isEmpty()) return@withLock emptyList()
+                val out = ArrayList<MessageNode>()
+                replayInto(parsed.lines, out)
+                out
+            }
+        }
+
+    /** 把旧单文件按 ~32KB 切成目录分片；完成后才删旧文件。幂等。 */
+    suspend fun migrateLegacyToPaged(conversationId: String): Boolean = withContext(Dispatchers.IO) {
+        lockOf(conversationId).withLock {
+            migrateLegacyLocked(conversationId)
+        }
+    }
+
+    private fun migrateLegacyLocked(conversationId: String): Boolean {
+        val legacy = legacyFileOf(conversationId)
+        if (!legacy.isFile || legacy.length() == 0L) return false
+        if (sortedPages(conversationId).isNotEmpty()) {
+            // 分片已存在，旧文件只是迁移中途崩掉的残留，直接清掉
+            runCatching { legacy.delete() }
+            return false
+        }
+        val bytes = runCatching { legacy.readBytes() }.getOrNull() ?: return false
+        val parsed = parseLines(bytes)
+        if (parsed.lines.isEmpty()) return false
+        val nodes = replay(parsed.lines)
+        val ok = runCatching { writePagedSnapshotLocked(conversationId, nodes) }.isSuccess
+        if (ok) runCatching { legacy.delete() }
+        return ok
+    }
+
+    /** 全量加载（给统计、索引、搜索、内部一致性用；UI 不用） */
+    suspend fun load(conversationId: String): List<MessageNode>? = withContext(Dispatchers.IO) {
+        lockOf(conversationId).withLock {
+            loadAllLocked(conversationId)
+        }
+    }
+
+    private fun loadAllLocked(conversationId: String): List<MessageNode>? {
+        if (!hasAnyData(conversationId)) return null
+        val pages = sortedPages(conversationId)
+        if (pages.isEmpty()) {
+            val legacy = legacyFileOf(conversationId)
+            val bytes = runCatching { legacy.readBytes() }.getOrNull() ?: return null
+            val parsed = parseLines(bytes)
+            if (parsed.lines.isEmpty()) return null
+            truncateTailIfNeeded(legacy, parsed.truncatedAt)
+            return replay(parsed.lines)
+        }
+        val out = ArrayList<MessageNode>()
+        for (file in pages) {
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            val parsed = parseLines(bytes)
+            truncateTailIfNeeded(file, parsed.truncatedAt)
+            if (parsed.lines.isNotEmpty()) replayInto(parsed.lines, out)
+        }
+        return out
+    }
+
+    private fun truncateTailIfNeeded(file: File, truncatedAt: Long?) {
+        truncatedAt?.let { keep ->
+            runCatching {
+                RandomAccessFile(file, "rw").use { raf -> raf.setLength(keep) }
+            }.onFailure { Log.w(TAG, "truncate tail failed for ${file.name}", it) }
+        }
+    }
+
+    /** 覆盖写入：按 32KB 切成多个自包含分片，临时目录写好再原子换名。 */
     suspend fun writeSnapshot(conversationId: String, nodes: List<MessageNode>) =
         withContext(Dispatchers.IO) {
             lockOf(conversationId).withLock {
-                writeSnapshotLocked(conversationId, nodes)
+                writePagedSnapshotLocked(conversationId, nodes)
+                runCatching { legacyFileOf(conversationId).delete() }
+                updateFileRefCache(conversationId, nodes)
             }
         }
 
-    /**
-     * 只在文件还不存在时写入快照；文件已存在就什么都不做，返回 false。
-     *
-     * 给「旧数据就地迁成 jsonl」用：读旧表 → 写 jsonl 的窗口里可能有人先写了
-     * （后台迁移和用户打开会话赛跑），后来者绝不能用手里的旧数据覆盖别人的新内容。
-     * 存在性检查在锁内做，和写入原子。
-     */
+    /** 只在完全没有数据时写快照；存在则返回 false，用于迁移防覆盖 */
     suspend fun writeSnapshotIfAbsent(conversationId: String, nodes: List<MessageNode>): Boolean =
         withContext(Dispatchers.IO) {
             lockOf(conversationId).withLock {
-                val file = fileOf(conversationId)
-                if (file.isFile && file.length() > 0L) return@withLock false
-                writeSnapshotLocked(conversationId, nodes)
+                if (hasAnyData(conversationId)) return@withLock false
+                writePagedSnapshotLocked(conversationId, nodes)
                 true
             }
         }
 
-    private fun writeSnapshotLocked(conversationId: String, nodes: List<MessageNode>) {
-        val file = fileOf(conversationId)
-        val tmp = File(rootDir, "$conversationId.jsonl.tmp")
+    private fun headerLine(pageIndex: Int): String = buildJsonObject {
+        put("k", "h")
+        put("v", FORMAT_VERSION)
+        put("p", pageIndex)
+    }.toString()
+
+    /** 把一个页面里的节点编码为 `f` 行（单页压紧格式） */
+    private fun pageSnapshotLine(nodes: List<MessageNode>): String = buildJsonObject {
+        put("k", "f")
+        put("n", encodeNodes(nodes))
+    }.toString()
+
+    /** 当前页超出目标大小时另起一页；单个节点超 32KB 时独占一页。 */
+    private fun writePagedSnapshotLocked(conversationId: String, nodes: List<MessageNode>) {
+        val dir = dirOf(conversationId)
+        val tmp = File(rootDir, "$conversationId.paged.tmp")
         rootDir.mkdirs()
-        FileOutputStream(tmp, false).use { out ->
-            out.write((headerLine() + "\n").toByteArray(Charsets.UTF_8))
-            out.write((snapshotLine(nodes).replaceLoneSurrogates() + "\n").toByteArray(Charsets.UTF_8))
-            out.flush()
-            runCatching { out.fd.sync() }
+        if (tmp.exists()) runCatching { tmp.deleteRecursively() }
+        if (!tmp.mkdirs()) {
+            Log.e(TAG, "writePagedSnapshotLocked: cannot create $tmp")
+            return
         }
-        // rename 在同一个文件系统上是原子替换，不需要先删旧文件：
-        // 先删再 rename 的话，中间进程被杀就把会话正文弄没了
-        if (!tmp.renameTo(file)) {
-            Log.e(TAG, "writeSnapshotLocked: rename failed for $conversationId")
-            runCatching { tmp.copyTo(file, overwrite = true); tmp.delete() }
+        val chunks = ArrayList<List<MessageNode>>()
+        var cur = ArrayList<MessageNode>()
+        var curBytes = 0
+        nodes.forEach { node ->
+            val line = pageNodeLine(node).replaceLoneSurrogates()
+            val size = line.length + 1
+            if (cur.isNotEmpty() && curBytes + size > PAGE_TARGET_BYTES) {
+                chunks.add(cur)
+                cur = ArrayList()
+                curBytes = 0
+            }
+            cur.add(node)
+            curBytes += size
         }
-        updateFileRefCache(conversationId, nodes)
+        if (cur.isNotEmpty()) chunks.add(cur)
+        // 空会话也要有一个空页，让 exists 返回 true
+        if (chunks.isEmpty()) chunks.add(emptyList())
+
+        chunks.forEachIndexed { index, chunk ->
+            val out = File(tmp, "p%04d.jsonl".format(index))
+            FileOutputStream(out, false).use { f ->
+                f.write((headerLine(index) + "\n").toByteArray(Charsets.UTF_8))
+                if (chunk.isNotEmpty()) {
+                    f.write((pageSnapshotLine(chunk).replaceLoneSurrogates() + "\n").toByteArray(Charsets.UTF_8))
+                }
+                f.flush()
+                runCatching { f.fd.sync() }
+            }
+        }
+        // 先挪走旧目录，再原子换名；失败则回滚，保证不会半路丢数据
+        val old = File(rootDir, "$conversationId.old")
+        if (old.exists()) runCatching { old.deleteRecursively() }
+        if (dir.exists() && !dir.renameTo(old)) {
+            Log.e(TAG, "writePagedSnapshotLocked: cannot rename old dir for $conversationId")
+            tmp.deleteRecursively()
+            return
+        }
+        if (!tmp.renameTo(dir)) {
+            Log.e(TAG, "writePagedSnapshotLocked: cannot rename new dir for $conversationId")
+            if (old.exists()) old.renameTo(dir)
+            return
+        }
+        if (old.exists()) runCatching { old.deleteRecursively() }
     }
 
+    /** 单节点的完整行（用于算分片大小） */
+    private fun pageNodeLine(node: MessageNode): String = buildJsonObject {
+        put("k", "n")
+        put("id", node.id.toString())
+        put("s", node.selectIndex)
+        put("m", encodeMessages(node.messages))
+    }.toString()
+
     /**
-     * 把 `previous` → `current` 的差异追加成日志记录。
-     *
-     * `previous` 为 null 说明是新会话，直接写全量快照。
-     * 结构变化（中间插删、重排）无法用少量记录表达时，退回全量快照，宁可多写几百 KB 也不写错。
+     * 增量写入：previous/current 的差异追加到最后一页，
+     * 若最后一页超过 PAGE_MAX_BYTES 则把整份 current 重切成新分片。
+     * previous 为 null 或无法用少量记录表达时退回全量分片重写。
      */
     suspend fun appendDiff(
         conversationId: String,
@@ -153,23 +333,58 @@ class ConversationLogStore(
         durable: Boolean,
     ) = withContext(Dispatchers.IO) {
         lockOf(conversationId).withLock {
-            val file = fileOf(conversationId)
-            if (previous == null || !file.isFile || file.length() == 0L) {
-                writeSnapshotLocked(conversationId, current)
+            migrateLegacyLocked(conversationId)
+            val pages = sortedPages(conversationId)
+            if (previous == null || pages.isEmpty()) {
+                writePagedSnapshotLocked(conversationId, current)
+                runCatching { legacyFileOf(conversationId).delete() }
+                updateFileRefCache(conversationId, current)
                 return@withLock
             }
             val records = buildDiffRecords(previous, current)
             if (records == null) {
-                // 差异无法用增量记录表达，退成全量快照
-                writeSnapshotLocked(conversationId, current)
+                writePagedSnapshotLocked(conversationId, current)
+                updateFileRefCache(conversationId, current)
                 return@withLock
             }
             if (records.isEmpty()) return@withLock
-            rootDir.mkdirs()
-            FileOutputStream(file, true).use { out ->
-                val sb = StringBuilder()
-                records.forEach { sb.append(it.replaceLoneSurrogates()).append('\n') }
-                out.write(sb.toString().toByteArray(Charsets.UTF_8))
+            val last = pages.last()
+            // 每页必须能独立重放：追加到最后一页的增量只能作用于最后一页已有的节点。
+            // 检查 previous 中所有「不在最后一页」的节点，在 current 同下标处是否原样保留；
+            // 若有改动/删除/重排（意味着 diff 会生成跨页的 d/u/a/s/t/i 记录），退回全量重切。
+            val lastBytes = runCatching { last.readBytes() }.getOrNull()
+            if (lastBytes == null) {
+                writePagedSnapshotLocked(conversationId, current)
+                updateFileRefCache(conversationId, current)
+                return@withLock
+            }
+            val lastParsed = parseLines(lastBytes)
+            val lastNodes = if (lastParsed.lines.isEmpty()) emptyList()
+                else replay(lastParsed.lines)
+            val lastIds = lastNodes.mapTo(HashSet()) { it.id.toString() }
+            val crossPageChange = previous.indices.any { i ->
+                val prev = previous[i]
+                prev.id.toString() !in lastIds &&
+                    (i >= current.size || current[i] !== prev || current[i].id != prev.id)
+            }
+            if (crossPageChange) {
+                writePagedSnapshotLocked(conversationId, current)
+                updateFileRefCache(conversationId, current)
+                return@withLock
+            }
+            val sb = StringBuilder()
+            records.forEach { sb.append(it.replaceLoneSurrogates()).append('\n') }
+            val delta = sb.toString().toByteArray(Charsets.UTF_8)
+            // 单页超过 64KB 时重切，保证每片轻量；但若最后一页本来就是单个巨型节点页
+            // （重切也拆不开），只要增量不大就直接追加，避免每次发消息都全量重写 14MB。
+            val lastWasOversized = last.length() > PAGE_MAX_BYTES
+            if (delta.size > PAGE_TARGET_BYTES || (!lastWasOversized && last.length() + delta.size > PAGE_MAX_BYTES)) {
+                writePagedSnapshotLocked(conversationId, current)
+                updateFileRefCache(conversationId, current)
+                return@withLock
+            }
+            FileOutputStream(last, true).use { out ->
+                out.write(delta)
                 out.flush()
                 if (durable) runCatching { out.fd.sync() }
             }
@@ -179,50 +394,39 @@ class ConversationLogStore(
 
     suspend fun delete(conversationId: String) = withContext(Dispatchers.IO) {
         lockOf(conversationId).withLock {
-            val file = fileOf(conversationId)
-            if (file.exists() && !file.delete()) {
-                Log.w(TAG, "delete: cannot remove $conversationId jsonl")
-            }
+            runCatching { dirOf(conversationId).deleteRecursively() }
+            runCatching { legacyFileOf(conversationId).delete() }
             fileRefCache.values.forEach { it.remove(conversationId) }
         }
     }
 
-    /** 日志行数明显多于活跃节点数时压紧成一条全量快照，避免文件无限膨胀。 */
+    /** 最后一个分片日志行数太多时压紧成单页快照，避免尾页无限膨胀。 */
     suspend fun compactIfNeeded(conversationId: String, nodes: List<MessageNode>) {
         withContext(Dispatchers.IO) {
             lockOf(conversationId).withLock {
-                val file = fileOf(conversationId)
-                if (!file.isFile) return@withLock
-                val lines: Int
-                try {
-                    lines = file.useLines { it.count() }
-                } catch (e: Exception) {
-                    Log.w(TAG, "compactIfNeeded: count failed for $conversationId", e)
-                    return@withLock
-                }
-                if (lines <= nodes.size * 3 + 32) return@withLock
-                if (file.length() <= 2L * 1024 * 1024) return@withLock
-                writeSnapshotLocked(conversationId, nodes)
+                val last = sortedPages(conversationId).lastOrNull() ?: return@withLock
+                val lines = runCatching { last.useLines { it.count() } }.getOrDefault(0)
+                // 分片后每页本来就不大，但最后一页会被增量记录不断追加（例如反复编辑同一个节点），
+                // 行数或体积超过阈值就压紧重切，防止尾页膨胀
+                if (lines <= 12 && last.length() <= PAGE_TARGET_BYTES) return@withLock
+                writePagedSnapshotLocked(conversationId, nodes)
             }
         }
     }
 
     /**
      * 这个附件地址有没有被任何会话引用。
-     *
-     * 索引建好（启动后台建一次，见 [buildFileRefIndex]）后命中内存 O(1)；
-     * 还没建好时退回逐行扫（冷启动后头几秒内的调用，扫到目标会话就停，
-     * 不是每次都扫 202MB——命中前面的会话就提前返回）。
+     * 索引建好后命中内存 O(1)；未建好时逐页扫（找到即返回）。
      */
     suspend fun hasFileReference(rawUrl: String): Boolean = withContext(Dispatchers.IO) {
         fileRefCache[rawUrl]?.let { if (it.isNotEmpty()) return@withContext true }
         if (fileRefIndexBuilt) return@withContext false
-        // 逐行扫：找到第一个引用就返回 true；全扫完没有才是没有。
-        // 结果不写缓存——后台索引建好后由它接管，避免这里的半截结论覆盖准确值
         val hit = runCatching {
-            rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-                .orEmpty()
+            rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
                 .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
+            rootDir.listFiles { f -> f.isDirectory }.orEmpty()
+                .any { dir -> dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
+                    .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } } }
         }.getOrElse {
             Log.w(TAG, "hasFileReference: scan failed", it)
             false
@@ -230,74 +434,52 @@ class ConversationLogStore(
         hit
     }
 
-    /** 附件引用索引是否已经从 jsonl 全量建好 */
+    /** 附件引用索引是否已经从分片全量建好 */
     @Volatile private var fileRefIndexBuilt = false
     private val fileRefIndexMutex = Mutex()
 
-    /**
-     * 全量建一次附件引用索引（后台调用，不阻塞任何 UI）。
-     *
-     * 实现说明：**不解析 JSON**。只按字节切行，对含 "file://" 的行提取 url。
-     * 之前用 replay+完整解析，133 个文件 202MB 要 8-10 秒 CPU，实测拖慢冷启动；
-     * 字节扫只找子串，同样的数据量约 1-2 秒，且内存峰值从 28MB/文件降到 16KB 窗口。
-     *
-     * 一致性与此前一致：每个文件的「读 → 提取 → 清旧条目 → 写缓存」都在会话锁里，
-     * 与写入路径完全串行，不会把建索引读到的旧引用写回去盖掉用户新状态。
-     *
-     * 提取规则与 extractFileUrls 的结果一致：消息和工具输出里的 file:// 附件 url
-     * 在 jsonl 里都是原样存储的（不含引号和转义），所以按字节定位后向前截出 url
-     * 就能得到与解析 JSON 相同的集合。
-     */
+    /** 全量建一次附件引用索引（后台调用，不阻塞 UI；字节级扫描，不解析 JSON）。 */
     suspend fun buildFileRefIndex() = withContext(Dispatchers.IO) {
         if (fileRefIndexBuilt) return@withContext
         fileRefIndexMutex.withLock {
             if (fileRefIndexBuilt) return@withLock
+            val allFiles = ArrayList<File>()
             rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-                .orEmpty()
-                .forEach { file ->
-                    val convId = file.name.removeSuffix(".jsonl")
-                    lockOf(convId).withLock {
-                        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock
-                        if (bytes.isEmpty()) return@withLock
-                        val urls = scanFileRefs(bytes)
-                        // 先清掉这个会话在缓存里的旧条目再写入当前内容的引用，
-                        // 和 updateFileRefCache 的语义保持一致
-                        fileRefCache.values.forEach { it.remove(convId) }
-                        urls.forEach { url ->
-                            fileRefCache.getOrPut(url) { ConcurrentHashMap.newKeySet() }.add(convId)
-                        }
+                ?.let { allFiles.addAll(it) }
+            rootDir.listFiles { f -> f.isDirectory }?.forEach { dir ->
+                dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
+                    ?.let { allFiles.addAll(it) }
+            }
+            allFiles.forEach { file ->
+                val convId = if (file.parentFile?.parentFile == rootDir) {
+                    file.parentFile!!.name
+                } else {
+                    file.name.removeSuffix(".jsonl")
+                }
+                lockOf(convId).withLock {
+                    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock
+                    if (bytes.isEmpty()) return@withLock
+                    val urls = scanFileRefs(bytes)
+                    fileRefCache.values.forEach { it.remove(convId) }
+                    urls.forEach { url ->
+                        fileRefCache.getOrPut(url) { ConcurrentHashMap.newKeySet() }.add(convId)
                     }
                 }
+            }
             fileRefIndexBuilt = true
             Log.i(TAG, "buildFileRefIndex: done (${fileRefCache.size} urls)")
         }
     }
 
-    /**
-     * 字节级扫描一个 jsonl 里的 file:// 附件 url。
-     *
-     * 附件 url 在日志行里是 JSON 字符串值，前后都有引号，值本身不含 " 或 \\，
-     * 所以从 "file://" 向后扫到最近的引号就是完整 url。行分隔用 0x0A——
-     * JSON 字符串值里的 0x0A 一定是转义过的 \\n（两个字节），不会撞上真换行。
-     */
     private fun scanFileRefs(bytes: ByteArray): Set<String> {
         val out = HashSet<String>()
         val needle = "file://".toByteArray(Charsets.UTF_8)
         var i = 0
         val n = bytes.size
         while (i <= n - needle.size) {
-            // 找下一个 file://
             var j = 0
             while (j < needle.size && bytes[i + j] == needle[j]) j++
-            if (j < needle.size) {
-                // 不匹配就跳到下一个可能位置：为快而粗糙，只走一步也行，
-                // 但 202MB 逐字节比对仍然很慢（Java 没有 memmem）；
-                // 先粗跳：file:// 里没有高频字符可跳表，这里直接 i++ 逐位走，
-                // 内层循环由 JVM intrinsic 优化，实测 202MB ~1.5s 可接受
-                i++
-                continue
-            }
-            // 命中：url 从 i 开始，向后找到结束引号
+            if (j < needle.size) { i++; continue }
             var end = i + needle.size
             while (end < n) {
                 val b = bytes[end]
@@ -306,9 +488,6 @@ class ConversationLogStore(
             }
             if (end < n && end > i + needle.size) {
                 val url = String(bytes, i, end - i, Charsets.UTF_8)
-                // 只要本地文件路径，与 extractFileUrls 的 file:// 前缀过滤一致；
-                // 终止在 \ 或换行（值里不会有裸引号，出现即异常截断）时也取到终止符前，
-                // 比丢弃整个 url 更接近真实内容
                 if (url.length > 7) out.add(url)
             }
             i = end.coerceAtLeast(i + 1)
@@ -316,66 +495,66 @@ class ConversationLogStore(
         return out
     }
 
-    /**
-     * 这会话 jsonl 的字节数，给内存缓存估体积用。
-     *
-     * 不自己遍历节点算大小：那要递归过所有 parts、拼字符串，代价比读一遍文件还高。
-     * 文件大小是现成的 stat，而且和体积成正比（字符串在内存里也是相近的量级）。
-     */
+    /** 会话正文总字节数（统计用，不缓存） */
     fun fileSize(conversationId: String): Long {
-        val f = fileOf(conversationId)
-        return if (f.isFile) f.length() else 0L
+        val legacy = legacyFileOf(conversationId)
+        if (legacy.isFile) return legacy.length()
+        return sortedPages(conversationId).sumOf { it.length() }
     }
 
-    /** 目录里所有 jsonl 的会话 id（用于统计和索引重建）。 */
-    fun listConversationIds(): List<String> =
-        rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-            .orEmpty()
-            .map { it.name.removeSuffix(".jsonl") }
+    /** 目录里所有会话 id（兼容旧单文件与新分片目录） */
+    fun listConversationIds(): List<String> {
+        val out = HashSet<String>()
+        rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
+            .forEach { out.add(it.name.removeSuffix(".jsonl")) }
+        rootDir.listFiles { f -> f.isDirectory }.orEmpty()
+            .forEach { dir ->
+                if (dir.listFiles { f -> f.isFile && f.name.matches(Regex("p\\d{4}\\.jsonl")) }
+                    .orEmpty().isNotEmpty()) out.add(dir.name)
+            }
+        return out.toList()
+    }
 
-    /**
-     * 所有会话的活跃节点总数，给统计页用。
-     *
-     * 只解析每行的 `k` / `id` 两个字段，不碰 `m` 里的消息内容；消息体占文件绗大多数，
-     * 跳过它以后很快。所以这里直接走完整重放的顺序模型（t 截断需要知道顺序），
-     * 但只存 id 列表，不存消息内容，内存开销极小。
-     */
+    /** 所有会话的活跃节点总数，给统计页用；不解析消息体。 */
     suspend fun countNodes(): Int = withContext(Dispatchers.IO) {
         var total = 0
-        rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty().forEach { file ->
+        listConversationIds().forEach { convId ->
             val order = ArrayList<String>()
-            runCatching {
-                file.useLines { lines ->
-                    lines.forEach { line ->
-                        if (line.isBlank()) return@forEach
-                        val obj = runCatching {
-                            JsonInstant.parseToJsonElement(line).jsonObject
-                        }.getOrNull() ?: return@forEach
-                        when (obj["k"]?.jsonPrimitive?.content) {
-                            "f" -> {
-                                order.clear()
-                                obj["n"]?.jsonArray?.forEach { item ->
-                                    item.jsonObject["id"]?.jsonPrimitive?.content?.let(order::add)
-                                }
-                            }
-                            "n", "r", "i" -> {
-                                val id = obj["id"]?.jsonPrimitive?.content ?: return@forEach
-                                if (id !in order) order.add(id)
-                            }
-                            "d" ->
-                                obj["id"]?.jsonPrimitive?.content?.let(order::remove)
-                            "t" -> {
-                                val id = obj["id"]?.jsonPrimitive?.content.orEmpty()
-                                if (id.isEmpty()) {
+            val files = sortedPages(convId).ifEmpty {
+                legacyFileOf(convId).takeIf { it.isFile }?.let { listOf(it) } ?: emptyList()
+            }
+            files.forEach { file ->
+                runCatching {
+                    file.useLines { lines ->
+                        lines.forEach { line ->
+                            if (line.isBlank()) return@forEach
+                            val obj = runCatching {
+                                JsonInstant.parseToJsonElement(line).jsonObject
+                            }.getOrNull() ?: return@forEach
+                            when (obj["k"]?.jsonPrimitive?.content) {
+                                "f" -> {
                                     order.clear()
-                                } else {
-                                    val pos = order.indexOf(id)
-                                    if (pos >= 0) {
-                                        while (order.size > pos + 1) order.removeAt(order.size - 1)
+                                    obj["n"]?.jsonArray?.forEach { item ->
+                                        item.jsonObject["id"]?.jsonPrimitive?.content?.let(order::add)
+                                    }
+                                }
+                                "n", "r", "i" -> {
+                                    val id = obj["id"]?.jsonPrimitive?.content ?: return@forEach
+                                    if (id !in order) order.add(id)
+                                }
+                                "d" -> obj["id"]?.jsonPrimitive?.content?.let(order::remove)
+                                "t" -> {
+                                    val id = obj["id"]?.jsonPrimitive?.content.orEmpty()
+                                    if (id.isEmpty()) {
+                                        order.clear()
+                                    } else {
+                                        val pos = order.indexOf(id)
+                                        if (pos >= 0) {
+                                            while (order.size > pos + 1) order.removeAt(order.size - 1)
+                                        }
                                     }
                                 }
                             }
-                            else -> Unit
                         }
                     }
                 }
@@ -385,8 +564,8 @@ class ConversationLogStore(
         total
     }
 
+    /** 附件引用缓存增量维护：写入时按会话清掉旧条目，再写入当前内容的引用 */
     private fun updateFileRefCache(conversationId: String, nodes: List<MessageNode>) {
-        // 缓存只做加速：先按会话整体失效，避免删掉附件后缓存还留着旧结论
         fileRefCache.values.forEach { it.remove(conversationId) }
         val urls = extractFileUrls(nodes)
         urls.forEach { url ->
@@ -622,6 +801,12 @@ class ConversationLogStore(
         return ParsedLog(lines, truncatedAt)
     }
 
+    /** 把一页的行重放到 out（每页自带 h 头；本页 f 行清空本页状态，不跨页） */
+    private fun replayInto(lines: List<String>, out: MutableList<MessageNode>) {
+        val pageNodes = replay(lines)
+        out.addAll(pageNodes)
+    }
+
     private fun replay(lines: List<String>): List<MessageNode> {
         val order = ArrayList<String>()
         val messages = HashMap<String, MutableList<UIMessage>>()
@@ -798,6 +983,8 @@ class ConversationLogStore(
         private const val NEWLINE: Byte = 0x0A
         private const val DOUBLE_QUOTE: Byte = 0x22
         private const val BACKSLASH: Byte = 0x5C
+        private const val PAGE_TARGET_BYTES = 32 * 1024
+        private const val PAGE_MAX_BYTES = 64 * 1024
 
         /** 目录位置：<filesDir>/db/conversations */
         fun defaultDir(filesDir: File): File = File(File(filesDir, "db"), "conversations")

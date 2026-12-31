@@ -331,9 +331,43 @@ class ChatService(
 
     private suspend fun ensureInitialized(session: ConversationSession) {
         session.initialize(
-            load = { loadConversation(session.id) },
+            load = { loadConversationTail(session.id) },
             create = { newConversation(session.id) },
         )
+        // 无感补齐剩余页：只改当前会话的 messageNodes，不写盘、不加缓存；
+        // 会话切换或回收时自动取消，下一页在 IO 上逐页读（每页 ~32KB）
+        startPagedFill(session)
+    }
+
+    /** 首屏只读尾页，~32KB，立刻出 UI */
+    private suspend fun loadConversationTail(conversationId: Uuid): Conversation? {
+        val conversation = conversationRepo.getConversationWithTailNodes(conversationId)
+            ?: return null
+        val bound = conversation.bindConfig(settingsStore.awaitLoaded())
+        if (bound !== conversation) conversationRepo.updateConversationConfig(bound)
+        // 旧单文件在后台切成 32KB 分片；期间首屏读到的尾段仍是旧文件全量，安全
+        appScope.launch(Dispatchers.IO) {
+            runCatching { conversationRepo.migrateLegacyLog(conversationId.toString()) }
+        }
+        return bound
+    }
+
+    /** 后台逐页往前补齐；重写 conversation.messageNodes，不触发落库 */
+    private fun startPagedFill(session: ConversationSession) {
+        val tail = session.state.value
+        if (session.state.value.messageNodes.isEmpty()) return
+        if (session.pagedFillJob?.isActive == true) return
+        session.pagedFillJob = appScope.launch(Dispatchers.IO) {
+            val convId = session.id.toString()
+            val initial = conversationRepo.loadMessageNodesTailWithState(convId) ?: return@launch
+            if (initial.second.fromLegacy) return@launch
+            var page = initial.second.earliestLoadedPage - 1
+            while (page >= 0 && isActive) {
+                val older = conversationRepo.loadMessageNodesOlderPage(convId, page) ?: break
+                session.prependLoadedNodes(older)
+                page--
+            }
+        }
     }
 
     /** 持有会话引用并确保已加载后执行 [block]；[createIfMissing] 为 false 时数据库里没有就抛 NotFoundException */
@@ -344,12 +378,13 @@ class ChatService(
         block: suspend (ConversationSession) -> T,
     ): T = sessionManager.withSession(conversationId) { session ->
         session.initialize(
-            load = { loadConversation(conversationId) },
+            load = { loadConversationTail(conversationId) },
             create = {
                 if (!createIfMissing) throw NotFoundException("Conversation not found")
                 newConversation(conversationId, newConversationAssistantId)
             },
         )
+        startPagedFill(session)
         block(session)
     }
 
@@ -586,9 +621,10 @@ class ChatService(
                 val hasNotices = withContext(Dispatchers.Default) {
                     // 通知来自已经开始过的会话；会话刚被删除时不能重新创建
                     session.initialize(
-                        load = { loadConversation(conversationId) },
+                        load = { loadConversationTail(conversationId) },
                         create = { throw NotFoundException("Conversation not found") },
                     )
+                    startPagedFill(session)
                     // 加载前不知道是否在等审批；审批后执行完工具，这一轮会自己取走通知
                     if (session.state.value.isAwaitingToolApproval) return@withContext false
                     val notices = session.inbox.takeNotices()

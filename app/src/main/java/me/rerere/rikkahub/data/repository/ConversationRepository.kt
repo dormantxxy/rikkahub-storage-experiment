@@ -57,65 +57,9 @@ class ConversationRepository(
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
 
-        /**
-         * 正文内存缓存（同时是算增量日志的基准）的体积上限，按 JSON 字符数估算。
-         *
-         * 为什么不能按节点数限制（之前就是这么写的，已经是 bug）：真机上 12MB 的会话
-         * 只有 265 个节点，而 14.4MB 的反而有 796 个——大小和节点数完全不成比例，
-         * 因为体积 90% 是工具输出文本。按节点数卡 400 的结果是最大的那几个会话
-         * 永远被挤出缓存，每次切回去都要重解析 13MB JSON（实测 63ms + 28MB 瞬时分配）。
-         *
-         * jsonl 是 append-only 日志，重放只能从头读，没法只读尾部；所以“切回秒进”只能靠这里。
-         * 上限定 24MB：够装下 1 个超大 cop会话（14.4MB）加一串小会话，低端机也吃得住。
-         */
-        private const val MAX_CACHED_CHARS = 24L * 1024 * 1024
     }
 
     private val rebuildIndexMutex = Mutex()
-
-    /**
-     * 已加载会话的内存缓存（LRU，按体积限量）。
-     *
-     * 会话正文是 append-only 日志，重放只能从头读，所以“切回来秒进”靠的就是这个：
-     * 实测 13MB / 656 节点的会话冷读 63ms，命中后是 0。
-     * 任何写入/删除都会使它失效，不会拿到过期内容。
-     */
-    private val nodeCache = object : LinkedHashMap<String, List<MessageNode>>(8, 0.75f, true) {}
-    private val nodeCacheLock = Any()
-
-    /** 每个缓存条目估算的字符数（按 jsonl 记下的体积），用于限量淘汰 */
-    private val nodeCacheSizes = HashMap<String, Long>()
-    private var cachedChars = 0L
-
-    /** 每个缓存条目的收藏节点 id 集合；与库里的对得上就不必重新构造节点对象 */
-    private val nodeCacheFavorites = HashMap<String, Set<Uuid>>()
-
-    private fun cacheGet(id: String): List<MessageNode>? = synchronized(nodeCacheLock) {
-        nodeCache[id]
-    }
-
-    private fun cachePut(id: String, nodes: List<MessageNode>, sizeChars: Long) = synchronized(nodeCacheLock) {
-        nodeCache.remove(id)?.let { cachedChars -= nodeCacheSizes.remove(id) ?: 0L }
-        nodeCache[id] = nodes
-        nodeCacheSizes[id] = sizeChars
-        // 收藏标记跟上次不一定一致（写入路径不查 favorites 表），强制下次重算
-        nodeCacheFavorites.remove(id)
-        cachedChars += sizeChars
-        // 超过上限就淘汰最久没用过的，直到降下来。
-        // 至少留一个：不然一份超大会话刚放进去就被自己挤出去，永远命不中
-        while (cachedChars > MAX_CACHED_CHARS && nodeCache.size > 1) {
-            val eldest = nodeCache.keys.firstOrNull() ?: break
-            nodeCache.remove(eldest)
-            nodeCacheFavorites.remove(eldest)
-            cachedChars -= nodeCacheSizes.remove(eldest) ?: 0L
-        }
-    }
-
-    private fun cacheDrop(id: String) = synchronized(nodeCacheLock) {
-        nodeCache.remove(id)
-        nodeCacheFavorites.remove(id)
-        cachedChars -= nodeCacheSizes.remove(id) ?: 0L
-    }
 
     suspend fun hasFileReference(fileUrl: String): Boolean {
         // jsonl 的附件索引/逐行扫都用原始 url 做 key（提取逻辑 extractFileUrls 收集的就是原始 url）
@@ -127,6 +71,13 @@ class ConversationRepository(
             if (messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))) return true
         }
         return false
+    }
+
+    /** 首屏专用：读会话元数据 + 尾页节点，不读全量正文 */
+    suspend fun getConversationWithTailNodes(conversationId: Uuid): Conversation? {
+        val entity = conversationDAO.getConversationById(conversationId.toString()) ?: return null
+        val tail = loadMessageNodesTailWithState(conversationId.toString()) ?: return null
+        return conversationEntityToConversation(entity, tail.first)
     }
 
     /** 旧表是否已经清空；为空时跳过每次的旧表查询 */
@@ -490,8 +441,6 @@ class ConversationRepository(
         }
         // 正文写 jsonl：新会话直接写全量快照，不再往 message_node 表里塞几十 KB
         logStore.writeSnapshot(id, conversation.messageNodes)
-        // 写出去的就是最新的，直接把它放进缓存（下次读不用再重放）
-        cachePut(id, conversation.messageNodes, logStore.fileSize(id))
         withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
     }
 
@@ -503,7 +452,7 @@ class ConversationRepository(
                 conversationToConversationEntity(conversation)
             )
         }
-        val previous = cacheGet(id)
+        val previous = null
         // 首次写这个会话（或者进程重启后的第一次）不知道之前是什么样，直接写一份快照对齐
         logStore.appendDiff(
             conversationId = id,
@@ -511,9 +460,6 @@ class ConversationRepository(
             current = conversation.messageNodes,
             durable = durable,
         )
-        // 写出去的这份就是最新状态（既是算增量的基准，也是读缓存），
-        // 直接放回去，接下去读同一个会话不用再重放一遍 jsonl
-        cachePut(id, conversation.messageNodes, logStore.fileSize(id))
         runCatching { logStore.compactIfNeeded(id, conversation.messageNodes) }
             .onFailure { Log.w(TAG, "updateConversation: compact failed for $id", it) }
         // durable=false 是生成中途的 checkpoint，此时不改搜索索引（代价太大，而且半成品没人搜）。
@@ -534,7 +480,6 @@ class ConversationRepository(
         withIndexRecovery(Unit) { messageFtsManager.deleteConversation(conversationId) }
         runCatching { logStore.delete(conversationId) }
             .onFailure { Log.w(TAG, "deleteConversation: remove jsonl failed for $conversationId", it) }
-        cacheDrop(conversationId)
         database.withTransaction {
             // 收藏表和会话没有外键，要单独删
             favoriteDAO.deleteNodeFavoritesOfConversation(conversationId)
@@ -727,27 +672,63 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
-        // 命中内存缓存就直接返回（会话正文是 append-only 日志，重放只能从头读，
-        // 切回去“秒进”靠的就是这个）
-        cacheGet(conversationId)?.let { cached ->
-            return applyFavorites(conversationId, cached)
+    /**
+     * 首屏快速加载：只读尾页（~32KB），不缓存、不常驻，立刻把结尾消息交给 UI。
+     * 剩余页由 [loadTailNodes] 的调用方在后台逐页无感补齐到同一个会话状态。
+     */
+    suspend fun loadMessageNodesTail(conversationId: String): List<MessageNode>? {
+        val tail = runCatching { logStore.loadTail(conversationId, maxPages = 1) }
+            .onFailure { Log.w(TAG, "loadMessageNodesTail: failed for $conversationId", it) }
+            .getOrNull() ?: return null
+        if (tail.fromLegacy) {
+            // 旧单文件还没迁成分片：先按尾段返回（此时是整份），后台会迁移
+            return applyFavorites(conversationId, tail.nodes)
         }
-        // 正文优先从 jsonl 读（一个文件一次顺序读，不走 SQLite 事务）
+        return applyFavorites(conversationId, tail.nodes)
+    }
+
+    /** 分页补齐状态：从哪个页往前读、总页数 */
+    data class PagedTailState(
+        val earliestLoadedPage: Int,
+        val totalPages: Int,
+        val fromLegacy: Boolean = false,
+    )
+
+    suspend fun loadMessageNodesTailWithState(conversationId: String): Pair<List<MessageNode>, PagedTailState>? {
+        val tail = runCatching { logStore.loadTail(conversationId, maxPages = 1) }
+            .onFailure { Log.w(TAG, "loadMessageNodesTail: failed for $conversationId", it) }
+            .getOrNull() ?: return null
+        val state = PagedTailState(
+            earliestLoadedPage = tail.earliestLoadedPage,
+            totalPages = tail.olderPages + 1,
+            fromLegacy = tail.fromLegacy,
+        )
+        return applyFavorites(conversationId, tail.nodes) to state
+    }
+
+    /** 后台补读一页并应用收藏标记 */
+    suspend fun loadMessageNodesOlderPage(conversationId: String, pageIndex: Int): List<MessageNode>? {
+        val part = runCatching { logStore.loadOlderPage(conversationId, pageIndex) }
+            .onFailure { Log.w(TAG, "loadMessageNodesOlderPage: failed for $conversationId p$pageIndex", it) }
+            .getOrNull() ?: return null
+        return applyFavorites(conversationId, part)
+    }
+
+    /** 旧单文件迁移成分片（后台） */
+    suspend fun migrateLegacyLog(conversationId: String): Boolean =
+        runCatching { logStore.migrateLegacyToPaged(conversationId) }
+            .onFailure { Log.w(TAG, "migrateLegacyLog: failed for $conversationId", it) }
+            .getOrDefault(false)
+
+    /** 全量加载（索引/搜索/统计等非 UI 路径） */
+    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
         val fromLog = runCatching { logStore.load(conversationId) }
             .onFailure { Log.w(TAG, "loadMessageNodes: jsonl load failed for $conversationId", it) }
             .getOrNull()
-        if (fromLog != null) {
-            cachePut(conversationId, fromLog, logStore.fileSize(conversationId))
-            return applyFavorites(conversationId, fromLog)
-        }
+        if (fromLog != null) return applyFavorites(conversationId, fromLog)
 
-        // 旧数据（本次改造前落盘的）还在 message_node 表里，读出来后就地迁成 jsonl。
-        // 用 IfAbsent：后台迁移可能已经写了这份文件（或者写入的同时用户已经发了新消息），
-        // 手里这份从旧表读出的快照绝不能覆盖文件里更新的内容
         val legacy = loadMessageNodesFromDatabase(conversationId)
         if (legacy.isNotEmpty()) {
-            cachePut(conversationId, legacy, logStore.fileSize(conversationId))
             runCatching { logStore.writeSnapshotIfAbsent(conversationId, legacy) }
                 .onFailure { Log.w(TAG, "loadMessageNodes: migrate to jsonl failed for $conversationId", it) }
         }
@@ -763,26 +744,11 @@ class ConversationRepository(
             .getFavoriteNodeIdsOfConversation(conversationId)
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
             .toSet()
-
-        // 常用的会话里大多节点都没收藏，没必要每次读都重新构造 656 个节点对象。
-        // 先把缓存里标记的收藏 id 集合与库里对一下，一样就直接返回原列表。
-        val cachedFavorites = synchronized(nodeCacheLock) { nodeCacheFavorites[conversationId] }
-        if (cachedFavorites != null && cachedFavorites == favoriteNodeIds) return nodes
-
-        val result = nodes.map { node ->
+        if (favoriteNodeIds.isEmpty() && nodes.none { it.isFavorite }) return nodes
+        return nodes.map { node ->
             val fav = node.id in favoriteNodeIds
             if (node.isFavorite == fav) node else node.copy(isFavorite = fav)
         }
-        // 收藏标记变了，把缓存里的那份也换成新的，直接把新的收藏集合一起写进去
-        // （不用 cachePut：它会把收藏集合清掉，下次又得重算）
-        synchronized(nodeCacheLock) {
-            val size = nodeCacheSizes[conversationId]
-            if (size != null) {
-                nodeCache[conversationId] = result
-                nodeCacheFavorites[conversationId] = favoriteNodeIds
-            }
-        }
-        return result
     }
 
     private suspend fun loadMessageNodesFromDatabase(conversationId: String): List<MessageNode> {

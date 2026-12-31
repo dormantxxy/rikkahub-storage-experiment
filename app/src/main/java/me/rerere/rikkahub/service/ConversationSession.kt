@@ -52,6 +52,8 @@ class ConversationSession(
     val state: StateFlow<Conversation> = _state.asStateFlow()
     private val initializationMutex = Mutex()
     private val writeMutex = Mutex()
+    /** 后台分页补齐任务；flush 前必须等它完成，避免用尾段当落库基准 */
+    var pagedFillJob: kotlinx.coroutines.Job? = null
 
     @Volatile
     var isInitialized = false
@@ -95,6 +97,28 @@ class ConversationSession(
         }
     }
 
+    /**
+     * 后台分页补齐：把更早的页前置到当前内存列表。
+     * 只改 _state，不动 lastWritten —— 补齐不是用户修改，不能触发落库。
+     * 补齐期间若用户已开始编辑/生成，则用 id 去重合并，绝不覆盖尾部新消息。
+     */
+    fun prependLoadedNodes(earlier: List<MessageNode>) {
+        if (earlier.isEmpty()) return
+        synchronized(this) {
+            val current = _state.value
+            val existingIds = current.messageNodes.mapTo(HashSet()) { it.id }
+            val add = earlier.filterNot { it.id in existingIds }
+            if (add.isEmpty()) return@synchronized
+            val updated = current.copy(messageNodes = add + current.messageNodes)
+            _state.value = updated
+            // 补齐只是把盘上更早的页读进内存，不代表用户改了内容：
+            // 若 lastWritten 还是尾段，下一次 flush 会误判成「列表结构大改」而全量重写 14MB。
+            // 在补齐过程中只有 lastWritten 尚未被用户修改时才同步推进；
+            // 若用户已改过（lastWritten !== current），保持原样让 flush 正常算 diff。
+            if (lastWritten === current) lastWritten = updated
+        }
+    }
+
     /** 在最新状态上修改会话，只改内存；需要落库时之后调用 [flush] */
     fun update(transform: (Conversation) -> Conversation): Conversation = checkNotNull(tryUpdate(transform))
 
@@ -114,6 +138,7 @@ class ConversationSession(
      */
     suspend fun flush(durable: Boolean = true): Conversation {
         if (!isInitialized) return state.value
+        pagedFillJob?.join()
         return writeMutex.withLock {
             val latest = state.value
             if (latest === lastWritten) return@withLock latest
@@ -333,6 +358,8 @@ class ConversationSession(
     fun cleanup() {
         _generationJob.value = null
         cancelJobs()
+        pagedFillJob?.cancel()
+        pagedFillJob = null
         idleCheckJob?.cancel()
         idleCheckJob = null
     }

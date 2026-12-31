@@ -55,6 +55,8 @@ class ConversationSession(
     private val writeMutex = Mutex()
     /** 后台分页补齐任务；flush 前必须等它完成，避免用尾段当落库基准 */
     var pagedFillJob: kotlinx.coroutines.Job? = null
+    /** 后台分页补齐是否进行中；UI 等它结束再做首次滚动定位，避免前置插入导致位置乱跳 */
+    val pagedFillActive = kotlinx.coroutines.flow.MutableStateFlow(false)
 
     @Volatile
     var isInitialized = false
@@ -338,6 +340,9 @@ class ConversationSession(
                 // 回收前把只改了内存的内容落库；落库失败就留在内存里，等下次释放引用或生成结束时再检查。
                 // 还没落过库的会话不在这里新建：只打开过、没发过消息的新会话不该留下记录
                 try {
+                    // 离开 5 秒回收前若后台分页补齐还没跑完，先等它结束：
+                    // 否则 flush 会把「尾段+半截前置」当权威列表，退回全量快照覆盖磁盘上完整的分片
+                    pagedFillJob?.join()
                     if (existsInDatabase) flush()
                 } catch (e: CancellationException) {
                     throw e
@@ -361,6 +366,7 @@ class ConversationSession(
         cancelJobs()
         pagedFillJob?.cancel()
         pagedFillJob = null
+        pagedFillActive.value = false
         idleCheckJob?.cancel()
         idleCheckJob = null
     }

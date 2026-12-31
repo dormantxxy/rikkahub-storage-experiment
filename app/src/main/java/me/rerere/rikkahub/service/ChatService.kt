@@ -18,6 +18,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
@@ -264,6 +268,13 @@ class ChatService(
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
         sessionManager.getConversationFlow(conversationId)
 
+    /** 订阅该会话的后台补齐状态（session 可能稍后创建，所以用 flow 动态取） */
+    fun getPagedFillActive(conversationId: Uuid): StateFlow<Boolean> =
+        sessionManager.sessionsFlow
+            .map { it[conversationId]?.pagedFillActive ?: kotlinx.coroutines.flow.flowOf(false) }
+            .flatMapLatest { it }
+            .stateIn(appScope, SharingStarted.WhileSubscribed(5000), true)
+
     /** 会话的最新内容：已加载的以内存为准，否则读数据库 */
     suspend fun getConversation(conversationId: Uuid): Conversation? =
         sessionManager.get(conversationId)?.takeIf { it.isInitialized }?.state?.value
@@ -357,15 +368,21 @@ class ChatService(
         val tail = session.state.value
         if (session.state.value.messageNodes.isEmpty()) return
         if (session.pagedFillJob?.isActive == true) return
+        // 同步置位（在 launch 之前），UI 不会读到 false 而提前按尾段定位
+        session.pagedFillActive.value = true
         session.pagedFillJob = appScope.launch(Dispatchers.IO) {
-            val convId = session.id.toString()
-            val initial = conversationRepo.loadMessageNodesTailWithState(convId) ?: return@launch
-            if (initial.second.fromLegacy) return@launch
-            var page = initial.second.earliestLoadedPage - 1
-            while (page >= 0 && isActive) {
-                val older = conversationRepo.loadMessageNodesOlderPage(convId, page) ?: break
-                session.prependLoadedNodes(older)
-                page--
+            try {
+                val convId = session.id.toString()
+                val initial = conversationRepo.loadMessageNodesTailWithState(convId) ?: return@launch
+                if (initial.second.fromLegacy) return@launch
+                var page = initial.second.earliestLoadedPage - 1
+                while (page >= 0 && isActive) {
+                    val older = conversationRepo.loadMessageNodesOlderPage(convId, page) ?: break
+                    session.prependLoadedNodes(older)
+                    page--
+                }
+            } finally {
+                session.pagedFillActive.value = false
             }
         }
     }

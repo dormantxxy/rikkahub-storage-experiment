@@ -8,6 +8,7 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.localtools.ExtensionInstaller
+import me.rerere.rikkahub.data.db.store.ConversationLogStore
 import me.rerere.rikkahub.data.localtools.TermuxPrefixManager
 import me.rerere.rikkahub.data.localtools.ShellExecutor
 import me.rerere.rikkahub.data.localtools.ToolchainExecutor
@@ -92,14 +93,19 @@ val appModule = module {
         )
     }
 
-    // 启动时把旧表（message_node）里的会话正文迁成 jsonl。
-    // 放到后台跑，不堵启动；迁移完全幂等，中途被杀下次启动接着做。
+    // 启动时把旧表（message_node）里的会话正文迁成 jsonl，并建附件引用索引。
+    // 放到后台跑，不堵启动；两者都幂等，中途被杀下次启动接着做。
     single(createdAtStart = true) {
         val appScope: AppScope = get()
         val repository: ConversationRepository = get()
+        val logStore: ConversationLogStore = get()
         appScope.launch(Dispatchers.IO) {
             runCatching { repository.migrateLegacyConversationNodes() }
                 .onFailure { android.util.Log.w("AppModule", "legacy node migration failed", it) }
+            // 附件引用索引：建好后删附件时的引用检查是 O(1)；
+            // 没建好之前 hasFileReference 会退回逐行扫（结果正确，只是慢）
+            runCatching { logStore.buildFileRefIndex() }
+                .onFailure { android.util.Log.w("AppModule", "file ref index build failed", it) }
         }
         Unit
     }

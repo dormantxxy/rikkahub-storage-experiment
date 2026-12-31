@@ -93,11 +93,31 @@ class ConversationLogStore(
         }
     }
 
-    /** 覆盖写入：用一条 `f` 全量快照重写整个文件（先写临时文件再原子替换）。 */
+    /**
+     * 覆盖写入：用一条 `f` 全量快照重写整个文件（先写临时文件再原子替换）。
+     * 调用方手里的节点列表是唯一权威状态时用这个（内存会话落库）。
+     */
     suspend fun writeSnapshot(conversationId: String, nodes: List<MessageNode>) =
         withContext(Dispatchers.IO) {
             lockOf(conversationId).withLock {
                 writeSnapshotLocked(conversationId, nodes)
+            }
+        }
+
+    /**
+     * 只在文件还不存在时写入快照；文件已存在就什么都不做，返回 false。
+     *
+     * 给「旧数据就地迁成 jsonl」用：读旧表 → 写 jsonl 的窗口里可能有人先写了
+     * （后台迁移和用户打开会话赛跑），后来者绝不能用手里的旧数据覆盖别人的新内容。
+     * 存在性检查在锁内做，和写入原子。
+     */
+    suspend fun writeSnapshotIfAbsent(conversationId: String, nodes: List<MessageNode>): Boolean =
+        withContext(Dispatchers.IO) {
+            lockOf(conversationId).withLock {
+                val file = fileOf(conversationId)
+                if (file.isFile && file.length() > 0L) return@withLock false
+                writeSnapshotLocked(conversationId, nodes)
+                true
             }
         }
 
@@ -189,25 +209,56 @@ class ConversationLogStore(
 
     /**
      * 这个附件地址有没有被任何会话引用。
-     * 只看本机已落盘的 jsonl；缓存命中直接返回，未命中时按文件顺序扫描并记住结果。
+     *
+     * 索引建好（启动后台建一次，见 [buildFileRefIndex]）后命中内存 O(1)；
+     * 还没建好时退回逐行扫（冷启动后头几秒内的调用，扫到目标会话就停，
+     * 不是每次都扫 202MB——命中前面的会话就提前返回）。
      */
-    suspend fun hasFileReference(encodedUrl: String): Boolean = withContext(Dispatchers.IO) {
-        fileRefCache[encodedUrl]?.let { if (it.isNotEmpty()) return@withContext true }
-        val needle = encodedUrl
+    suspend fun hasFileReference(rawUrl: String): Boolean = withContext(Dispatchers.IO) {
+        fileRefCache[rawUrl]?.let { if (it.isNotEmpty()) return@withContext true }
+        if (fileRefIndexBuilt) return@withContext false
+        // 逐行扫：找到第一个引用就返回 true；全扫完没有才是没有。
+        // 结果不写缓存——后台索引建好后由它接管，避免这里的半截结论覆盖准确值
         val hit = runCatching {
             rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
                 .orEmpty()
-                .any { file ->
-                    file.useLines { seq -> seq.any { it.contains(needle) } }
-                }
+                .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
         }.getOrElse {
             Log.w(TAG, "hasFileReference: scan failed", it)
             false
         }
-        if (hit) {
-            fileRefCache.getOrPut(encodedUrl) { ConcurrentHashMap.newKeySet() }
-        }
         hit
+    }
+
+    /** 附件引用索引是否已经从 jsonl 全量建好 */
+    @Volatile private var fileRefIndexBuilt = false
+    private val fileRefIndexMutex = Mutex()
+
+    /**
+     * 全量建一次附件引用索引（后台调用，不阻塞任何 UI）。
+     *
+     * 建好后 hasFileReference 是 O(1) 内存查询；写入路径（updateFileRefCache）
+     * 增量维护，删除会话时也清理对应条目，不会过期。
+     * 重复调用只建一次；建完前并发调用共享同一个互斥。
+     */
+    suspend fun buildFileRefIndex() = withContext(Dispatchers.IO) {
+        if (fileRefIndexBuilt) return@withContext
+        fileRefIndexMutex.withLock {
+            if (fileRefIndexBuilt) return@withLock
+            rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
+                .orEmpty()
+                .forEach { file ->
+                    val convId = file.name.removeSuffix(".jsonl")
+                    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@forEach
+                    if (bytes.isEmpty()) return@forEach
+                    val nodes = replay(parseLines(bytes).lines)
+                    extractFileUrls(nodes).forEach { url ->
+                        fileRefCache.getOrPut(url) { ConcurrentHashMap.newKeySet() }.add(convId)
+                    }
+                }
+            fileRefIndexBuilt = true
+            Log.i(TAG, "buildFileRefIndex: done (${fileRefCache.size} urls)")
+        }
     }
 
     /**

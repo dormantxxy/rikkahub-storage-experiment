@@ -118,14 +118,13 @@ class ConversationRepository(
     }
 
     suspend fun hasFileReference(fileUrl: String): Boolean {
-        val encoded = JsonInstant.encodeToString(fileUrl)
-        // 已经迁成 jsonl 的部分
-        if (logStore.hasFileReference(encoded)) return true
+        // jsonl 的附件索引/逐行扫都用原始 url 做 key（提取逻辑 extractFileUrls 收集的就是原始 url）
+        if (logStore.hasFileReference(fileUrl)) return true
         // 还没迁的旧会话仍只在 message_node 表里。不能只看 jsonl 就判“没引用”，
         // 否则待发附件的清理会把旧会话还在用的图片当垃圾删掉。
         // 旧表一旦清空就不必再查它（空表很快，但没必要反复跑 SQL）
         if (!legacyNodesCleared) {
-            if (messageNodeDAO.hasFileReference(encoded)) return true
+            if (messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))) return true
         }
         return false
     }
@@ -138,8 +137,8 @@ class ConversationRepository(
             assistantId = assistantId.toString(),
             limit = limit
         ).map { entity ->
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes)
+            // 只要 id/title/updateAt 三个字段，不读正文（一个会话可能 14MB，读 30 个就是 400MB IO）
+            conversationEntityToConversation(entity, emptyList())
         }
     }
 
@@ -444,7 +443,10 @@ class ConversationRepository(
                     if (remaining == 0) messageNodeDAO.deleteByConversation(id)
                     return@forEach
                 }
-                logStore.writeSnapshot(id, nodes)
+                // IfAbsent：读旧表的一秒里用户可能已打开会话并发了消息（文件已存在且更新），
+                // 绝不能把旧表快照盖上去。写失败（文件已存在）就跳过这个会话，旧行留给下次处理
+                val wrote = runCatching { logStore.writeSnapshotIfAbsent(id, nodes) }.getOrDefault(false)
+                if (!wrote) return@forEach
                 // 回读校验：重放出来的节点数对得上才删旧行
                 val written = logStore.load(id)
                 if (written != null && written.size == nodes.size) {
@@ -740,11 +742,13 @@ class ConversationRepository(
             return applyFavorites(conversationId, fromLog)
         }
 
-        // 旧数据（本次改造前落盘的）还在 message_node 表里，读出来后就地迁成 jsonl
+        // 旧数据（本次改造前落盘的）还在 message_node 表里，读出来后就地迁成 jsonl。
+        // 用 IfAbsent：后台迁移可能已经写了这份文件（或者写入的同时用户已经发了新消息），
+        // 手里这份从旧表读出的快照绝不能覆盖文件里更新的内容
         val legacy = loadMessageNodesFromDatabase(conversationId)
         if (legacy.isNotEmpty()) {
             cachePut(conversationId, legacy, logStore.fileSize(conversationId))
-            runCatching { logStore.writeSnapshot(conversationId, legacy) }
+            runCatching { logStore.writeSnapshotIfAbsent(conversationId, legacy) }
                 .onFailure { Log.w(TAG, "loadMessageNodes: migrate to jsonl failed for $conversationId", it) }
         }
         return legacy

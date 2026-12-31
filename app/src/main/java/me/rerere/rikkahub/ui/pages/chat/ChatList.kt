@@ -171,6 +171,8 @@ fun ChatList(
                 onToolAnswer = onToolAnswer,
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
+                onLoadOlder = onLoadOlder,
+                hasOlder = hasOlder,
                 selectionState = selectionState,
             )
         }
@@ -244,6 +246,8 @@ private fun ChatListNormal(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    onLoadOlder: () -> Unit = {},
+    hasOlder: Boolean = false,
     selectionState: ChatSelectionState,
 ) {
     val scope = rememberCoroutineScope()

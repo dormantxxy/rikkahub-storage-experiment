@@ -210,6 +210,17 @@ class ConversationLogStore(
         hit
     }
 
+    /**
+     * 这会话 jsonl 的字节数，给内存缓存估体积用。
+     *
+     * 不自己遍历节点算大小：那要递归过所有 parts、拼字符串，代价比读一遍文件还高。
+     * 文件大小是现成的 stat，而且和体积成正比（字符串在内存里也是相近的量级）。
+     */
+    fun fileSize(conversationId: String): Long {
+        val f = fileOf(conversationId)
+        return if (f.isFile) f.length() else 0L
+    }
+
     /** 目录里所有 jsonl 的会话 id（用于统计和索引重建）。 */
     fun listConversationIds(): List<String> =
         rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }

@@ -157,13 +157,23 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     }
 
     val renderer = remember(tool.toolName) { ToolUIRegistry.resolve(tool.toolName) }
-    val outputJson = remember(tool) {
+    // 工具输出的 JSON 解析。
+    //
+    // 之前是 remember(tool)：tool 是数据类，流式更新、重组织时对象一变就重跑，
+    // 而一条工具输出能到 356KB（实测最大会话里 1821 个 tool part、8.3MB 文本），
+    // 首屏渲染时每个可见项都重新拼字符串 + 解 JSON，就是 5 秒卡顿的源头。
+    // 现在拆成两步：拼文本看输出列表变没变，解 JSON 看拼出来的文本变没变。
+    // 超过尺寸上限直接不解析（渲染器都读不到字段，会用原文展示）。
+    val outputText = remember(tool.output) {
         if (tool.isExecuted) {
-            runCatching {
-                JsonInstant.parseToJsonElement(
-                    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                )
-            }.getOrNull()
+            tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        } else {
+            ""
+        }
+    }
+    val outputJson = remember(outputText, tool.isExecuted) {
+        if (tool.isExecuted && outputText.isNotEmpty() && outputText.length <= MAX_PARSEABLE_OUTPUT_CHARS) {
+            runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull()
         } else {
             null
         }
@@ -335,6 +345,15 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         )
     }
 }
+
+/**
+ * 超过这个长度就不把工具输出当 JSON 解析了。
+ *
+ * 真机上单条工具输出最大 356KB，解析一次就是几十毫秒；渲染器本来就只需要几个字段，
+ * 拿不到字段时会退回原文展示（DefaultToolPreview），用户看得到完整内容。
+ * 256KB 够容下任何正常返回的 JSON（工具输出本身就到了 32KB 截断上限）。
+ */
+private const val MAX_PARSEABLE_OUTPUT_CHARS = 256 * 1024
 
 /**
  * 工具执行耗时；执行中随时间刷新，没有计时（拒绝、问答、旧消息）时为 null

@@ -275,9 +275,27 @@ private val PreviewWhitespace = Regex("""\s+""")
  */
 fun conversationPreview(messagesNewestFirst: Sequence<UIMessage>): String = messagesNewestFirst
     .filter { (it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT) && !it.isContextCheckpoint }
-    .map { it.toText().toPreviewLine() }
+    .map { it.toPreviewSource().toPreviewLine() }
     .firstOrNull { it.isNotEmpty() }
     .orEmpty()
+
+/**
+ * 摘要只需 100 字，但一条工具输出能到 356KB。先按字符数截断再拼接，
+ * 不然只为了取前 100 字就要把几十万字拼接、过正则，生成时每 3 秒也会做一遍。
+ */
+private fun UIMessage.toPreviewSource(): String {
+    val limit = PREVIEW_MAX_LENGTH * 20
+    val sb = StringBuilder()
+    for (part in parts) {
+        if (part is UIMessagePart.Text) {
+            if (sb.isNotEmpty()) sb.append('\n')
+            val remain = limit - sb.length
+            if (remain <= 0) break
+            sb.append(part.text.take(remain))
+        }
+    }
+    return sb.toString()
+}
 
 /** 按当前选中的分支算出的最后一条消息摘要 */
 fun Conversation.computePreview(): String = conversationPreview(

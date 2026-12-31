@@ -119,6 +119,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
 
     val setting by vm.settings.collectAsStateWithLifecycle()
     val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val pagedFillActive by vm.pagedFillActive.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -176,8 +177,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
     }
 
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
-    // 首屏尾页一到就立刻定位，不等后台补齐（否则切会话明显卡一下）；
-    // 补齐前置插入时由下面的 LaunchedEffect 补偿滚动，保持底部位置不跳。
+    // 首屏尾页一到立刻按当前列表末尾定位（LazyColumn 会 clamp 到当前列表末尾），
+    // 不等后台补齐，切会话不卡；补齐完成瞬间（pagedFillActive true→false）再对齐真正的末尾。
     LaunchedEffect(nodeId, conversation.messageNodes.size) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
@@ -192,16 +193,24 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
         }
     }
 
-    // 后台逐批前置补齐时，LazyColumn 按 key 保持可见项但滚动 index 会漂移；
-    // 只要用户没有主动往上翻，就把滚动位置补回末尾，避免位置乱跳。
-    LaunchedEffect(conversation.messageNodes.firstOrNull()?.id, conversation.messageNodes.size) {
-        val state = chatListState
-        if (!vm.chatListInitialized || nodeId != null) return@LaunchedEffect
-        if (state.isScrollInProgress) return@LaunchedEffect
-        val lastVisible = state.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+    // 后台补齐把更早的页前置插入，滚动 index 会漂移；补齐完成瞬间对齐一次：
+    // - 深链（nodeId）：前置插入后 index 已漂移，按 key 重找 index 再定位
+    // - 普通打开：对齐末尾；用户已在补齐期间往上翻（正在滚动或不在底部）则不抢
+    LaunchedEffect(pagedFillActive) {
+        if (pagedFillActive) return@LaunchedEffect
+        if (!vm.chatListInitialized) return@LaunchedEffect
+        if (nodeId != null) {
+            val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
+            if (index >= 0) chatListState.scrollToItem(index)
+            return@LaunchedEffect
+        }
+        if (chatListState.isScrollInProgress) return@LaunchedEffect
+        val info = chatListState.layoutInfo
+        val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
         val total = conversation.messageNodes.size + 1 // + ScrollBottomKey
-        if (lastVisible.index < total - 3) return@LaunchedEffect // 用户已往上翻，不抢滚动
-        state.requestScrollToItem(total + 5)
+        // 用户已经往上翻过（末尾不在屏上）就不拽回去
+        if (lastVisible.index < total - 3) return@LaunchedEffect
+        chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
     }
 
     when {

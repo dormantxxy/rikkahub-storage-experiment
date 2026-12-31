@@ -9,6 +9,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.completeWith
@@ -18,6 +19,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -265,6 +269,13 @@ class ChatService(
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
         sessionManager.getConversationFlow(conversationId)
 
+    /** 该会话后台补齐是否进行中；UI 在补齐完成瞬间做一次末尾对齐 */
+    fun getPagedFillActive(conversationId: Uuid): StateFlow<Boolean> =
+        sessionManager.sessionsFlow
+            .map { it[conversationId]?.pagedFillActive ?: MutableStateFlow(false) }
+            .flatMapLatest { it }
+            .stateIn(appScope, SharingStarted.WhileSubscribed(5000), false)
+
     /** 切到新会话时停掉其他会话的后台补齐，避免抢 IO 造成卡顿 */
     private fun cancelOtherPagedFills(activeId: Uuid) {
         sessionManager.snapshot().forEach { session ->
@@ -375,11 +386,11 @@ class ChatService(
                 if (initial.second.fromLegacy) return@launch
                 var page = initial.second.earliestLoadedPage - 1
                 while (page >= 0 && isActive) {
-                    // 一次读 8 页（~256KB），只在整批读完后更新一次会话状态，
-                    // 避免逐页重组造成滑动/渲染卡顿
+                    // 一次读 16 页（~512KB），只在整批读完后更新一次会话状态，
+                    // 减少前置插入触发的重组次数（656 节点/142 页 → 约 9 次）
                     val batch = ArrayList<Int>()
                     var next = page
-                    while (next >= 0 && batch.size < 8) {
+                    while (next >= 0 && batch.size < 16) {
                         batch.add(next)
                         next--
                     }
@@ -387,6 +398,9 @@ class ChatService(
                     if (older.isEmpty()) break
                     session.prependLoadedNodes(older)
                     page = next
+                    // 每批之间让出几帧：列表替换会触发整列表重组，挤在一起会把
+                    // 抽屉动画/滑动卡掉帧。9 批 × 60ms ≈ 0.5s 补齐，肉眼无感
+                    delay(60)
                 }
             } finally {
                 session.pagedFillActive.value = false

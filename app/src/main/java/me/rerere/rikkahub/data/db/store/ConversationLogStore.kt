@@ -349,6 +349,10 @@ class ConversationLogStore(
             }
             val records = buildDiffRecords(previous, current)
             if (records == null) {
+                // durable=false 是流式 checkpoint（每 3 秒一次），只是崩溃保险：
+                // 差异无法增量表达（通常是生成中的大回复）就跳过这次，
+                // 3 秒后或轮次结束的 durable=true 才值得全量重写，绝不在 checkpoint 里重切 12MB
+                if (!durable) return@withLock
                 writePagedSnapshotLocked(conversationId, current)
                 updateFileRefCache(conversationId, current)
                 return@withLock
@@ -374,6 +378,7 @@ class ConversationLogStore(
                     (i >= current.size || current[i] !== prev || current[i].id != prev.id)
             }
             if (crossPageChange) {
+                if (!durable) return@withLock
                 writePagedSnapshotLocked(conversationId, current)
                 updateFileRefCache(conversationId, current)
                 return@withLock
@@ -385,6 +390,8 @@ class ConversationLogStore(
             // （重切也拆不开），只要增量不大就直接追加，避免每次发消息都全量重写 14MB。
             val lastWasOversized = last.length() > PAGE_MAX_BYTES
             if (delta.size > PAGE_TARGET_BYTES || (!lastWasOversized && last.length() + delta.size > PAGE_MAX_BYTES)) {
+                // 同上：checkpoint 不做全量重切，等 durable=true 再写
+                if (!durable) return@withLock
                 writePagedSnapshotLocked(conversationId, current)
                 updateFileRefCache(conversationId, current)
                 return@withLock

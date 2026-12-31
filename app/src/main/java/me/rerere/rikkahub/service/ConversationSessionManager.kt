@@ -25,6 +25,7 @@ class ConversationSessionManager(
 ) {
     private val lock = Any()
     private val sessions = MutableStateFlow<Map<Uuid, ConversationSession>>(emptyMap())
+    val sessionsFlow: StateFlow<Map<Uuid, ConversationSession>> = sessions.asStateFlow()
 
     fun get(conversationId: Uuid): ConversationSession? = sessions.value[conversationId]
 

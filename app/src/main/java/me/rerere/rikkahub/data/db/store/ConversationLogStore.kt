@@ -240,6 +240,10 @@ class ConversationLogStore(
      * 建好后 hasFileReference 是 O(1) 内存查询；写入路径（updateFileRefCache）
      * 增量维护，删除会话时也清理对应条目，不会过期。
      * 重复调用只建一次；建完前并发调用共享同一个互斥。
+     *
+     * 每个文件的「读 → 提取 → 写缓存」都放在该会话的锁里：
+     * 所有写入路径也是在同一把锁里更新缓存的，这样才能和用户操作完全串行，
+     * 不会把建索引读到的旧引用写回去、盖掉用户刚删除附件后的新状态。
      */
     suspend fun buildFileRefIndex() = withContext(Dispatchers.IO) {
         if (fileRefIndexBuilt) return@withContext
@@ -249,11 +253,16 @@ class ConversationLogStore(
                 .orEmpty()
                 .forEach { file ->
                     val convId = file.name.removeSuffix(".jsonl")
-                    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@forEach
-                    if (bytes.isEmpty()) return@forEach
-                    val nodes = replay(parseLines(bytes).lines)
-                    extractFileUrls(nodes).forEach { url ->
-                        fileRefCache.getOrPut(url) { ConcurrentHashMap.newKeySet() }.add(convId)
+                    lockOf(convId).withLock {
+                        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock
+                        if (bytes.isEmpty()) return@withLock
+                        val nodes = replay(parseLines(bytes).lines)
+                        // 先清掉这个会话在缓存里的旧条目再写入当前内容的引用，
+                        // 和 updateFileRefCache 的语义保持一致
+                        fileRefCache.values.forEach { it.remove(convId) }
+                        extractFileUrls(nodes).forEach { url ->
+                            fileRefCache.getOrPut(url) { ConcurrentHashMap.newKeySet() }.add(convId)
+                        }
                     }
                 }
             fileRefIndexBuilt = true

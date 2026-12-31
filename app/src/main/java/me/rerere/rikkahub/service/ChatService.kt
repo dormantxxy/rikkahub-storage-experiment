@@ -368,9 +368,9 @@ class ChatService(
         block: suspend (ConversationSession) -> T,
     ): T = sessionManager.withSession(conversationId) { session ->
         session.initialize(
-            load = {
+            load = load@ {
                 val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: throw NotFoundException("Conversation not found")
+                    ?: return@load null
                 val conv = conv0.bindConfig(settingsStore.awaitLoaded())
                 if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
                 session.windowStart = start
@@ -619,9 +619,9 @@ class ChatService(
                 val hasNotices = withContext(Dispatchers.Default) {
                     // 通知来自已经开始过的会话；会话刚被删除时不能重新创建
                     session.initialize(
-                        load = {
+                        load = load@ {
                 val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: throw NotFoundException("Conversation not found")
+                    ?: return@load null
                 val conv = conv0.bindConfig(settingsStore.awaitLoaded())
                 if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
                 session.windowStart = start

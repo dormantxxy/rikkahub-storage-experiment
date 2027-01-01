@@ -108,14 +108,9 @@ fun ChatList(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
-    onLoadOlder: () -> Unit = {},
-    hasOlder: Boolean = false,
-    onEnterPreview: () -> Unit = {},
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     // 无论点菜单还是手势左滑进入地图，展开过程中（progress > 0 且非纯返回）提前补齐正文为全量，保证高亮坐标一致
-    LaunchedEffect(previewMode) { if (previewMode) onEnterPreview() }
-    LaunchedEffect(Unit) { snapshotFlow { previewProgress.value > 0f }.collect { if (it) onEnterPreview() } }
     val scope = rememberCoroutineScope()
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val currentOnPreviewModeChange by rememberUpdatedState(onPreviewModeChange)
@@ -176,8 +171,6 @@ fun ChatList(
                 onToolAnswer = onToolAnswer,
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
-                onLoadOlder = onLoadOlder,
-                hasOlder = hasOlder,
                 selectionState = selectionState,
             )
         }
@@ -251,8 +244,6 @@ private fun ChatListNormal(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
-    onLoadOlder: () -> Unit = {},
-    hasOlder: Boolean = false,
     selectionState: ChatSelectionState,
 ) {
     val scope = rememberCoroutineScope()
@@ -326,17 +317,6 @@ private fun ChatListNormal(
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
 
-    // 预取「更早 10 条」：滑到离顶部还剩 5 条缓冲（firstVisibleItemIndex <= 5）时后台先读，滑到顶已无感接上。
-    // 同时顶部的加载小横条只在实际加载中显示在列表上方，不占 LazyColumn item 位置。
-    val currentHasOlder by rememberUpdatedState(hasOlder)
-    val currentOnLoadOlder by rememberUpdatedState(onLoadOlder)
-    LaunchedEffect(state) {
-        snapshotFlow { state.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .collect { first ->
-                if (currentHasOlder && first <= 5) currentOnLoadOlder()
-            }
-    }
 
     Box(
         modifier = Modifier

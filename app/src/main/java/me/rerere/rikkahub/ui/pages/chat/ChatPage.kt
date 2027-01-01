@@ -121,21 +121,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
-    val fullConversation by vm.conversation.collectAsStateWithLifecycle()
-    // 正文显示窗口：首屏只显示末尾 10 条；往上滑到剩 5 条时往前扩 10 条；跳转/地图时显示全量。
-    // 数据层 conversation 始终全量（128MB 缓存池 + 全量落盘），这里只是 subList 引用视图，发消息/流式输出零影响。
-    var visibleStart by rememberSaveable(id) { mutableStateOf(-1) }
-    LaunchedEffect(fullConversation.id, fullConversation.messageNodes.isEmpty()) {
-        if (visibleStart < 0 && fullConversation.messageNodes.isNotEmpty()) {
-            visibleStart = (fullConversation.messageNodes.size - 10).coerceAtLeast(0)
-        }
-    }
-    val fullList = fullConversation.messageNodes
-    val effectiveStart = if (visibleStart < 0) (fullList.size - 10).coerceAtLeast(0) else visibleStart.coerceIn(0, fullList.size)
-    val shownConversation = remember(fullConversation, effectiveStart) {
-        if (effectiveStart == 0) fullConversation else fullConversation.copy(messageNodes = fullList.subList(effectiveStart, fullList.size))
-    }
-    val conversation = shownConversation
+    val conversation by vm.conversation.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -195,33 +181,20 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     }
 
     // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
-    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
+    val chatListState = rememberLazyListState()
     val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
-    val onWindowExpandChange: (Int) -> Unit = { visibleStart = it }
-    // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
-    LaunchedEffect(id, nodeId, messageId) {
-        vm.chatListInitialized = false
-        if (drawerState.isOpen) drawerState.close()
-        softwareKeyboardController?.hide()
-        if (nodeId != null) {
-            visibleStart = 0
-            val index = vm.prepareJumpToNode(nodeId, messageId)
-            if (index >= 0) {
-                var frames = 0
-                while (chatListState.layoutInfo.totalItemsCount <= index && frames < 120) {
-                    androidx.compose.runtime.withFrameNanos { }
-                    frames++
-                }
-                chatListState.scrollToItem(index, scrollOffset = jumpTopOffsetPx)
+    // 与原版一致：数据加载后在每次会话（id）只定位一次（有 nodeId 跳到目标并留出顶栏间距，否则落底）
+    LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty()) {
+        if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
+            if (nodeId != null) {
+                val index = vm.prepareJumpToNode(nodeId, messageId)
+                val target = if (index >= 0) index else conversation.messageNodes.indexOfFirst { it.id == nodeId }
+                if (target >= 0) chatListState.scrollToItem(target, scrollOffset = jumpTopOffsetPx)
+            } else {
+                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
             }
-        } else {
-            withTimeoutOrNull(3000) { while (vm.conversation.value.messageNodes.isEmpty()) delay(16) }
-            val size = vm.conversation.value.messageNodes.size
-            visibleStart = (size - 10).coerceAtLeast(0)
-            val lastShown = if (size > 0) (size - visibleStart - 1).coerceAtLeast(0) else 0
-            chatListState.scrollToItem(lastShown)
+            vm.chatListInitialized = true
         }
-        vm.chatListInitialized = true
     }
     // 兜底：即使跳回同一 nodeId 参数未变，只要页面重新回到 RESUMED 且抽屉开着就收掉
     LifecycleResumeEffect(Unit) {
@@ -246,8 +219,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                 navController = navController,
                 vm = vm,
                 chatListState = chatListState,
-                visibleStart = visibleStart,
-                onVisibleStartChange = onWindowExpandChange,
                 assistant = assistant,
                 currentChatModel = currentChatModel,
                 bigScreen = isHomeTwoPane(),
@@ -280,8 +251,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
-                    visibleStart = visibleStart,
-                    onVisibleStartChange = onWindowExpandChange,
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = true,
@@ -315,8 +284,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
-                    visibleStart = visibleStart,
-                    onVisibleStartChange = onWindowExpandChange,
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = false,
@@ -348,15 +315,12 @@ private fun ChatPageContent(
     chatListState: LazyListState,
     assistant: Assistant,
     currentChatModel: Model?,
-    visibleStart: Int = 0,
-    onVisibleStartChange: (Int) -> Unit = {},
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
-    val previewTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { 96.dp.roundToPx() }
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
 
@@ -521,13 +485,10 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
-            val shownStart = (visibleStart - 10).coerceAtLeast(0)
             ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                onLoadOlder = { onVisibleStartChange(shownStart) },
-                hasOlder = visibleStart > 0,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
@@ -575,14 +536,9 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onEnterPreview = { onVisibleStartChange(0) },
                 onJumpToMessage = { index ->
                     previewMode = false
-                    onVisibleStartChange(0)
-                    scope.launch {
-                        androidx.compose.runtime.withFrameNanos { }
-                        chatListState.scrollToItem(index.coerceAtLeast(0), scrollOffset = -previewTopOffsetPx)
-                    }
+                    scope.launch { chatListState.requestScrollToItem(index) }
                 },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)

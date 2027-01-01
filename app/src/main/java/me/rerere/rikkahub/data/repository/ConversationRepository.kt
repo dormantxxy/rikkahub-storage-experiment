@@ -80,22 +80,6 @@ class ConversationRepository(
         return false
     }
 
-    /** 读会话元数据 + 全量节点（走 128MB 对象缓存池），内存恒全量，UI 窗口切片在显示层做 */
-    suspend fun getConversationWithWindow(conversationId: Uuid): Pair<Conversation, Int>? {
-        val id = conversationId.toString()
-        val entity = conversationDAO.getConversationById(id) ?: return null
-        var nodes = messageFileStore.loadAll(id)
-        if (nodes.isEmpty() && messageFileStore.hasConversation(id).not()) {
-            val legacy = loadAllMessageNodes(id)
-            if (legacy.isNotEmpty()) {
-                messageFileStore.writeAll(id, legacy, durable = true)
-                nodes = legacy
-            }
-        }
-        return conversationEntityToConversation(entity, applyFavorites(id, nodes)) to 0
-    }
-
-
 
 
     /** 按序号范围补齐全量（service 层需要完整列表时调用） */
@@ -463,33 +447,15 @@ class ConversationRepository(
     }
 
     /** 只更新窗口覆盖的磁盘消息文件，不动未加载的更早/更晚节点 */
-    suspend fun updateConversationWindow(
-        conversation: Conversation,
-        startIndex: Int,
-        durable: Boolean = true,
-        fullRewrite: Boolean = false,
-    ) {
+    /** 全量会话落盘：增量只写有变化的节点文件，不重写未变节点；正文更新同步全量 FTS 索引 */
+    suspend fun updateConversationFull(conversation: Conversation, durable: Boolean = true) {
         val id = conversation.id.toString()
         database.withTransaction {
             conversationDAO.update(conversationToConversationEntity(conversation))
         }
-        var persisted = messageFileStore.syncWindow(id, startIndex, conversation.messageNodes, durable, fullRewrite)
-        if (!persisted) {
-            // 结构变化退回整份重写；仅在 fullRewrite（内存持有全量节点）时才允许：
-            // 窗口态的 messageNodes 只是切片，writeAll 会把切片当全量覆盖磁盘造成丢数据
-            if (fullRewrite) {
-                persisted = messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
-            } else {
-                Log.w(TAG, "updateConversationWindow: structure changed in window mode, skip until full flush")
-            }
-        }
-        // 只有正文真正落盘成功才更新搜索索引；写失败却更新索引会导致搜到正文里不存在的内容
-        if (durable && persisted) {
-            if (fullRewrite) {
-                withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
-            } else {
-                withIndexRecovery(Unit) { messageFtsManager.indexWindow(id, conversation.messageNodes) }
-            }
+        messageFileStore.syncWindow(id, 0, conversation.messageNodes, durable, fullRewrite = true)
+        if (durable) {
+            withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
         }
     }
 

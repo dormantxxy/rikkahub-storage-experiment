@@ -1,16 +1,11 @@
 ## 本次构建更新（实验分支 build14）
 
-### 核心重构：显示层按需窗口 + 数据层恒全量（最稳架构）
-- **数据层 `ConversationSession` 内存里始终是完整全量**（128MB 对象缓存池让全量读取毫秒级完成），因此：落盘永远写全量/安全增量，绝不误删窗口外消息；发消息、重新生成、流式输出、切分支、拼 AI 上下文全部走原版同一条全量路径，零分叉。
-- **正文屏幕显示按需窗口**（只在 `ChatPage` 用十几行 `subList` 引用视图实现，零拷贝、0 磁盘 IO）：
-  - 首屏/冷启动/切换对话：只显示末尾 10 条，稳稳停在最后一条；
-  - 往上滑到离顶部剩 5 条时：立即往前多展开 10 条（数据已在内存，瞬间接上），位置不跳动；
-  - 发消息/流式生成时：新消息直接跟在底部继续显示，上方展开的历史保持原样。
-- **根治切换对话串消息/定位错**：`ChatPage` 的 `koinViewModel` 加上 `key = id.toString()`，切换会话必用新会话自己的 ViewModel（之前默认按类名缓存会复用旧会话 VM）。
-- 同步清理了之前会话层窗口同步、窗口落盘分支等复杂补丁，代码更短更安全。
+### 逻辑层 100% 对齐 `sync-341` 原版源码
+- **彻底移除所有窗口切片与分页补丁**：删掉 `visibleStart`、`windowStart`、`hasOlder` / `loadOlder`、`ensureFullNodes` 等全部窗口逻辑（累计净删几百行补丁）。
+- **读取对齐原版**：会话初始化走原版 `conversationRepo.getConversationById` 全量读，`ConversationSession.messageNodes` 始终是完整全量列表（保留 128MB 对象缓存池，重复读取走内存秒开）。
+- **UI 与交互对齐原版**：`ChatList` 直接拿全量 `conversation.messageNodes` 交给 LazyColumn 虚拟化渲染（只组合可见几项，长对话不占多份 UI）；地图高亮、顶栏胶囊、多选分享、重新生成置顶全部天然处于同一全量坐标系，就是原版行为。
+- **定位对齐原版**：恢复原版 `LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty())` + `if (!vm.chatListInitialized && ...)` 只定位一次（有目标滚到目标并留出顶部栏间距，无目标 `requestScrollToItem` 到底）。
+- **落盘全量安全**：恢复 `ConversationStore.write` 走全量 `updateConversationFull`（增量只写有变化的节点文件、同步全量 FTS 索引），不再有任何「把窗口 10 条当全量落盘」的风险。
 
-### 地图与搜索（保留已修复项）
-- 地图高亮完全沿用原版 `firstIndex..lastIndex` 区间高亮与定位效果：进入地图（菜单或左滑露出地图）即把显示窗口设为全量（`visibleStart = 0`），`currentIndex` 实时读 `chatListState.firstVisibleItemIndex`；点卡片回正文滚到对应 `firstIndex` 并留 96dp 顶栏间距。
-- 搜索崩溃修复：FTS 查询去掉 `GROUP BY`，改 Kotlin `distinctBy { it.nodeId }` 去重，`simple_snippet` 恢复正常。
-- 搜索精准跳转：跳转前展开全量（`visibleStart = 0`），等 LazyColumn 条目数覆盖目标下标后 `scrollToItem` 并带顶部偏移，完整露在标题栏下方。
-- 自动收侧栏抽屉：进入/回到聊天页立即关闭抽屉并用 `LifecycleResumeEffect` 兜底。
+### 存储层加速保留
+- 保留一消息一文件（`m/` 目录）与 128MB 对象缓存池、FTS `simple_snippet` 去 GROUP BY 修复、`koinViewModel(key = id.toString())` 防切会话复用旧 VM、抽屉自动收起。

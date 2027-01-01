@@ -59,40 +59,6 @@ class ConversationSession(
     @Volatile
     var isInitialized = false
         private set
-    /** 数据层恒为全量（windowStart=0），窗口切片只在 ChatPage 显示层完成 */
-    @Volatile
-    var windowStart: Int = 0
-
-    /** 按需补齐内存里完整 messageNodes 的回调（由 ChatService 注入） */
-    private var fullNodesLoader: (suspend () -> List<MessageNode>)? = null
-    private val fullNodesMutex = Mutex()
-    @Volatile
-    private var fullNodesLoaded = false
-    val windowIsFull: Boolean get() = true
-
-    fun setFullNodesLoader(loader: suspend () -> List<MessageNode>) {
-        fullNodesLoader = loader
-    }
-
-    /** service 层任何需要完整 messageNodes 的入口先调用本方法；已全量则立即返回 */
-    suspend fun ensureFullNodes() {
-        if (fullNodesLoaded || !isInitialized) return
-        fullNodesMutex.withLock {
-            if (fullNodesLoaded) return
-            val loader = fullNodesLoader ?: return
-            val full = loader()
-            synchronized(this) {
-                val current = _state.value
-                _state.value = current.copy(messageNodes = full)
-                // 首屏窗口只是同一份内容的切片，不是用户修改：同步推进 lastWritten
-                if (lastWritten === current) lastWritten = _state.value
-            }
-            windowStart = 0
-            fullNodesLoaded = true
-        }
-    }
-
-    suspend fun ensureTailNodes(limit: Int) {}
 
     // 上次落库、加载或新建时的状态，内存还是这个实例就说明没有要落库的修改；只在 writeMutex 内修改
     private var lastWritten: Conversation = initial

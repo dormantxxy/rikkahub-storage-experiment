@@ -172,12 +172,10 @@ class ChatService(
         }
 
         override suspend fun write(previous: Conversation?, current: Conversation, durable: Boolean) {
-            val session = sessionManager.get(current.id)
-            val start = session?.windowStart ?: 0
             if (previous == null && !conversationRepo.existsConversationById(current.id)) {
                 conversationRepo.insertConversation(current)
             } else {
-                conversationRepo.updateConversationWindow(current, start, durable = durable, fullRewrite = session?.windowIsFull ?: true)
+                conversationRepo.updateConversationFull(current, durable = durable)
             }
             if (previous != null && previous.messageNodes !== current.messageNodes) {
                 withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, current) }
@@ -265,7 +263,6 @@ class ChatService(
     }
 
     /** UI 上滑按需加载更早的 10 条，前插到会话窗口 */
-    fun getWindowStart(conversationId: Uuid): Int = 0
 
     /**
      * 搜索/收藏跳转准备：确保会话初始化并补齐全量节点（优先命中 128MB 对象缓存，几乎不读盘），
@@ -275,7 +272,6 @@ class ChatService(
         withLoadedSession(conversationId, createIfMissing = false) { session -> session }
         val session = sessionManager.get(conversationId) ?: return -1
         if (!session.isInitialized) return -1
-        session.ensureFullNodes()
         if (messageId != null) {
             val current = session.state.value
             val node = current.messageNodes.firstOrNull { it.id == nodeId }
@@ -360,16 +356,13 @@ class ChatService(
     private suspend fun ensureInitialized(session: ConversationSession) {
         session.initialize(
             load = load@ {
-                val (conv0, start) = conversationRepo.getConversationWithWindow(session.id)
-                    ?: return@load null
+                val conv0 = conversationRepo.getConversationById(session.id) ?: return@load null
                 val conv = conv0.bindConfig(settingsStore.awaitLoaded())
                 if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
-                session.windowStart = start
                 conv
             },
             create = { newConversation(session.id) },
         )
-        session.setFullNodesLoader { conversationRepo.loadAllNodesFromFiles(session.id) }
     }
 
     /** 持有会话引用并确保已加载后执行 [block]；[createIfMissing] 为 false 时数据库里没有就抛 NotFoundException */
@@ -381,12 +374,10 @@ class ChatService(
     ): T = sessionManager.withSession(conversationId) { session ->
         session.initialize(
             load = load@ {
-                val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: return@load null
-                val conv = conv0.bindConfig(settingsStore.awaitLoaded())
-                if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
-                session.windowStart = start
-                conv
+                val conv0 = conversationRepo.getConversationById(conversationId) ?: return@load null
+                    val conv = conv0.bindConfig(settingsStore.awaitLoaded())
+                    if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
+                    conv
             },
             create = {
                 if (!createIfMissing) throw NotFoundException("Conversation not found")
@@ -422,7 +413,6 @@ class ChatService(
      */
     private suspend fun mutate(conversationId: Uuid, transform: (Conversation) -> Conversation): Conversation =
         withLoadedSession(conversationId) { session ->
-            session.ensureFullNodes()
             session.update(transform)
             session.flush().also { dispatchInbox(conversationId) }
         }
@@ -568,7 +558,6 @@ class ChatService(
                 val previousIds = withContext(Dispatchers.Default) {
                     ensureInitialized(session)
                     finishInterruptedPendingTools(session)
-                    session.ensureFullNodes()
 
                     val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
                     val processedContent = queued.parts.replaceUserRegexes(assistant)
@@ -632,17 +621,14 @@ class ChatService(
                     // 通知来自已经开始过的会话；会话刚被删除时不能重新创建
                     session.initialize(
                         load = load@ {
-                val (conv0, start) = conversationRepo.getConversationWithWindow(conversationId)
-                    ?: return@load null
-                val conv = conv0.bindConfig(settingsStore.awaitLoaded())
-                if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
-                session.windowStart = start
-                conv
+                val conv0 = conversationRepo.getConversationById(conversationId) ?: return@load null
+                    val conv = conv0.bindConfig(settingsStore.awaitLoaded())
+                    if (conv !== conv0) conversationRepo.updateConversationConfig(conv)
+                    conv
             },
                         create = { throw NotFoundException("Conversation not found") },
                     )
                                 // 加载前不知道是否在等审批；审批后执行完工具，这一轮会自己取走通知
-                    session.ensureFullNodes()
                     if (session.state.value.isAwaitingToolApproval) return@withContext false
                     val notices = session.inbox.takeNotices()
                     if (notices.isEmpty()) return@withContext false
@@ -687,7 +673,6 @@ class ChatService(
                     previousJob?.join()
                     session.replyMessageId.value = null
                     ensureInitialized(session)
-                    session.ensureFullNodes()
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
                         ?: return@launchGenerationJob
 
@@ -744,8 +729,7 @@ class ChatService(
                             else -> ToolApprovalState.Denied(reason)
                         }
 
-                        session.ensureFullNodes()
-                        val updated = session.tryUpdate { it.withToolApproval(toolCallId, newApprovalState) }
+                            val updated = session.tryUpdate { it.withToolApproval(toolCallId, newApprovalState) }
                             ?: return@afterPreviousGeneration
                         session.flush()
 
@@ -776,7 +760,6 @@ class ChatService(
      * 失败时报告错误、暂停消息队列并返回 [TurnResult.Failed]；取消时直接抛出。
      */
     private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
-        session.ensureFullNodes()
         val conversationId = session.id
         // 先清理上一轮状态；确定历史后，仅为真正的续写恢复消息 ID。
         session.replyMessageId.value = null
@@ -1213,7 +1196,6 @@ class ChatService(
         clearSuggestions: Boolean,
         midTurn: Boolean = false,
     ) {
-        session.ensureFullNodes()
         val conversation = session.state.value
         val nodes = conversation.messageNodes
         val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
@@ -1530,7 +1512,6 @@ class ChatService(
                     if (messageText.isBlank()) return@withSession
 
                     val loadingText = context.getString(R.string.translating)
-                    session.ensureFullNodes()
                     session.update { it.withTranslation(message.id, loadingText) }
 
                     translationHandler.translateText(
@@ -1576,7 +1557,6 @@ class ChatService(
     ): Conversation {
         // fork 复制从头到目标消息的全部历史，窗口态只有尾 10 条，必须先补全量
         val source = withLoadedSession(conversationId) { session ->
-            session.ensureFullNodes()
             session.state.value
         }
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)

@@ -650,10 +650,7 @@ private object PreviewTextCache {
         val key = message.id.toString() + '\u0000' + raw
         cache[key]?.let { return it }
         val text = cleanPreviewText(raw)
-        if (cache.size >= MAX_ENTRIES) {
-            val it = cache.entries.iterator()
-            repeat(MAX_ENTRIES / 4) { if (it.hasNext()) { it.next(); it.remove() } }
-        }
+        if (cache.size >= MAX_ENTRIES) cache.keys.take(MAX_ENTRIES / 4).forEach(cache::remove)
         cache[key] = text
         return text
     }

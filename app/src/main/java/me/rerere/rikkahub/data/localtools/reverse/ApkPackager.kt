@@ -15,17 +15,43 @@ object ApkPackager {
     class BuildResult(val apkBytes: ByteArray, val entryCount: Int, val signedV1: Boolean, val signedV2: Boolean, val signedV3: Boolean = false, val scheme: ApkSigner.SignatureScheme? = null)
 
     /** 读取 ZIP 全部条目（保序） */
-    fun readEntries(apkPath: String): LinkedHashMap<String, ByteArray> {
+    /**
+     * 读 APK 条目。filter 非空时只解压命中的条目——APK 全量解压会占几十 MB 内存并触发频繁 GC，
+     * 导致 UI 卡顿，所以只读需要的条目。
+     */
+    fun readEntries(apkPath: String, filter: (String) -> Boolean = { true }): LinkedHashMap<String, ByteArray> {
         val map = LinkedHashMap<String, ByteArray>()
         ZipFile(apkPath).use { zf ->
             val en = zf.entries()
             while (en.hasMoreElements()) {
                 val e = en.nextElement()
                 if (e.isDirectory) continue
+                if (!filter(e.name)) continue
                 map[e.name] = zf.getInputStream(e).readBytes()
             }
         }
         return map
+    }
+
+    /** 只列条目名，不解压内容（用于 apk_open 的条目统计、签名检测）。 */
+    fun listEntryNames(apkPath: String): List<String> {
+        val out = ArrayList<String>()
+        ZipFile(apkPath).use { zf ->
+            val en = zf.entries()
+            while (en.hasMoreElements()) {
+                val e = en.nextElement()
+                if (!e.isDirectory) out.add(e.name)
+            }
+        }
+        return out
+    }
+
+    /** 按名读单个条目，不存在返回 null。 */
+    fun readEntry(apkPath: String, name: String): ByteArray? {
+        ZipFile(apkPath).use { zf ->
+            val e = zf.getEntry(name) ?: return null
+            return zf.getInputStream(e).readBytes()
+        }
     }
 
     /**

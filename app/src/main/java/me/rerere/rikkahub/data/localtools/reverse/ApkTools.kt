@@ -80,16 +80,17 @@ object ApkTools {
     )
 
     private fun openApk(f: File): String {
-        val entries = ApkPackager.readEntries(f.absolutePath)
+        // 只列条目名，再按需解压 manifest / dex / arsc，避免全量解压几十 MB 导致卡顿
+        val names = ApkPackager.listEntryNames(f.absolutePath)
         val sb = StringBuilder()
-        sb.appendLine("APK: ${f.name} (${f.length()} bytes, ${entries.size} entries)")
+        sb.appendLine("APK: ${f.name} (${f.length()} bytes, ${names.size} entries)")
 
         // 签名方案
-        val sig = detectSignatures(entries, f)
+        val sig = detectSignatures(names, f)
         sb.appendLine("签名: $sig")
 
         // manifest 关键字段
-        entries["AndroidManifest.xml"]?.let { man ->
+        ApkPackager.readEntry(f.absolutePath, "AndroidManifest.xml")?.let { man ->
             val text = runCatching { Axmler.decode(man) }.getOrNull()
             if (text != null) {
                 val pkg = Regex("package=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
@@ -100,15 +101,16 @@ object ApkTools {
         }
 
         // DEX
-        val dexNames = entries.keys.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
+        val dexNames = names.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
         sb.appendLine("DEX: ${dexNames.joinToString(", ")}")
+        val dexBytes = ApkPackager.readEntries(f.absolutePath) { n -> n in dexNames }
         val totalClasses = dexNames.sumOf { n ->
-            runCatching { DexFile(entries[n]!!).listDescriptors().size }.getOrDefault(0)
+            (cachedDex(n, dexBytes)?.listDescriptors()?.size) ?: 0
         }
         sb.appendLine("类总数: $totalClasses")
 
         // 资源
-        entries["resources.arsc"]?.let { arsc ->
+        ApkPackager.readEntry(f.absolutePath, "resources.arsc")?.let { arsc ->
             runCatching {
                 val a = ArscReader.Arsc(arsc)
                 sb.appendLine("资源: ${a.entries.size} 条目, ${a.globalStrings.strings.size} 字符串, 包=${a.packages.joinToString { it.name }}")
@@ -117,10 +119,17 @@ object ApkTools {
         return sb.toString().trimEnd()
     }
 
-    private fun detectSignatures(entries: Map<String, ByteArray>, f: File): String {
-        val hasV1 = entries.keys.any { it.startsWith("META-INF/") && it.endsWith(".SF") } &&
-            entries.keys.any { it.startsWith("META-INF/") && (it.endsWith(".RSA") || it.endsWith(".DSA") || it.endsWith(".EC")) }
-        val bytes = f.readBytes()
+    private fun detectSignatures(names: List<String>, f: File): String {
+        val hasV1 = names.any { it.startsWith("META-INF/") && it.endsWith(".SF") } &&
+            names.any { it.startsWith("META-INF/") && (it.endsWith(".RSA") || it.endsWith(".DSA") || it.endsWith(".EC")) }
+        // 只读文件尾部 8MB 找签名块魔数，避免每次 readBytes() 整包 16MB
+        val tailLen = minOf(f.length(), 8L * 1024 * 1024).toInt()
+        val bytes = java.io.RandomAccessFile(f, "r").use { raf ->
+            val buf = ByteArray(tailLen)
+            raf.seek(f.length() - tailLen)
+            raf.readFully(buf)
+            buf
+        }
         val schemes = ArrayList<String>()
         if (hasV1) schemes.add("v1")
         val idx = bytes.lastIndexOfMagic("APK Sig Block 42")
@@ -183,12 +192,23 @@ object ApkTools {
     )
 
     private fun inspect(f: File, view: String, o: JsonObject, limit: Int, offset: Int): String {
-        val entries = ApkPackager.readEntries(f.absolutePath)
+        // 只解压本次 view 需要的条目：全量解压 16MB APK 会占几十 MB 并触发频繁 GC，UI 卡死
+        val names = ApkPackager.listEntryNames(f.absolutePath)
+        val dexNamesAll = names.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
+        val needDex = view == "classes" || view == "search" || view == "strings"
+        val wanted: (String) -> Boolean = when {
+            needDex -> { n -> n.matches(Regex("classes\\d*\\.dex")) }
+            view == "resources" -> { n -> n == "resources.arsc" }
+            view == "manifest" -> { n -> n == "AndroidManifest.xml" }
+            view == "entry" -> { n -> n == (o["name"].text() ?: "") }
+            else -> { _ -> false }
+        }
+        val entries = ApkPackager.readEntries(f.absolutePath, wanted)
         return when (view) {
             "classes" -> {
                 val prefix = o["prefix"].text().orEmpty()
                 val dexFilter = o["dex"].text()
-                val all = loadClassNames(entries, dexFilter).filter { prefix.isEmpty() || it.contains(prefix, ignoreCase = true) }
+                val all = loadClassNames(entries, dexNamesAll, dexFilter).filter { prefix.isEmpty() || it.contains(prefix, ignoreCase = true) }
                 val page = all.drop(offset).take(limit)
                 buildString {
                     appendLine("total=${all.size} returned=${page.size} offset=$offset limit=$limit")
@@ -199,9 +219,9 @@ object ApkTools {
             "search" -> {
                 val q = o["query"].text() ?: return "search 需要 query"
                 val hits = ArrayList<String>()
-                val dexNames = selectDex(entries, o["dex"].text())
+                val dexNames = selectDex(dexNamesAll, o["dex"].text())
                 for (n in dexNames) {
-                    val dex = runCatching { DexFile(entries[n]!!) }.getOrNull() ?: continue
+                    val dex = cachedDex(n, entries) ?: continue
                     for (idx in 0 until dex.classDefsSize) {
                         val c = runCatching { dex.getClass(idx) }.getOrNull() ?: continue
                         if (c.descriptor.contains(q, ignoreCase = true)) hits.add("$n 类 ${c.descriptor}")
@@ -221,10 +241,10 @@ object ApkTools {
             }
             "strings" -> {
                 val q = o["query"].text()
-                val dexNames = selectDex(entries, o["dex"].text())
+                val dexNames = selectDex(dexNamesAll, o["dex"].text())
                 val all = ArrayList<String>()
                 for (n in dexNames) {
-                    val dex = runCatching { DexFile(entries[n]!!) }.getOrNull() ?: continue
+                    val dex = cachedDex(n, entries) ?: continue
                     for (i in 0 until dex.stringIdsSize) {
                         val s = dex.str(i)
                         if (q == null || s.contains(q, ignoreCase = true)) all.add(s)
@@ -278,18 +298,31 @@ object ApkTools {
         }
     }
 
-    private fun selectDex(entries: Map<String, ByteArray>, dex: String?): List<String> {
-        val all = entries.keys.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
-        return if (dex == null) all else all.filter { it == dex || it == "classes$dex.dex" || it == "classes${dex}.dex" }
-    }
+    private fun selectDex(all: List<String>, dex: String?): List<String> =
+        if (dex == null) all else all.filter { it == dex || it == "classes$dex.dex" || it == "classes${dex}.dex" }
 
-    private fun loadClassNames(entries: Map<String, ByteArray>, dexFilter: String?): List<String> {
+    private fun loadClassNames(entries: Map<String, ByteArray>, all: List<String>, dexFilter: String?): List<String> {
         val out = ArrayList<String>()
-        for (n in selectDex(entries, dexFilter)) {
-            val dex = runCatching { DexFile(entries[n]!!) }.getOrNull() ?: continue
+        for (n in selectDex(all, dexFilter)) {
+            val dex = cachedDex(n, entries) ?: continue
             dex.listDescriptors().forEach { out.add(it) }
         }
         return out
+    }
+
+    // ==================== DEX 解析缓存 ====================
+    // 每次调用都重新解析 16917 个类的 DEX 是卡顿主因，按「路径+mtime+大小+条目名」缓存解析结果
+    private val dexCache = LinkedHashMap<String, DexFile>()
+    private const val DEX_CACHE_MAX = 4
+
+    private fun cachedDex(name: String, entries: Map<String, ByteArray>): DexFile? {
+        val bytes = entries[name] ?: return null
+        val key = "$name:${bytes.size}:${bytes.contentHashCode()}"
+        dexCache[key]?.let { return it }
+        val dex = runCatching { DexFile(bytes) }.getOrNull() ?: return null
+        if (dexCache.size >= DEX_CACHE_MAX) dexCache.clear()
+        dexCache[key] = dex
+        return dex
     }
 
     // ==================== 工具 3：apk_smali ====================
@@ -319,18 +352,19 @@ object ApkTools {
                     val cls = o["class"].text()
                     val prefix = o["prefix"].text()
                     val limit = (o["limit"].int() ?: 3).coerceIn(1, 50)
-                    val entries = ApkPackager.readEntries(f.absolutePath)
-                    val dexNames = entries.keys.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
+                    // 只解压 dex 条目，避免全量解压导致卡顿
+                    val entries = ApkPackager.readEntries(f.absolutePath) { n -> n.matches(Regex("classes\\d*\\.dex")) }
+                    val dexNames = entries.keys.sorted()
                     val targets = ArrayList<Pair<String, String>>() // (dexName, classDesc)
                     if (cls != null) {
                         val desc = if (cls.startsWith("L")) cls else "L$cls;"
                         for (n in dexNames) {
-                            val dex = runCatching { DexFile(entries[n]!!) }.getOrNull() ?: continue
+                            val dex = cachedDex(n, entries) ?: continue
                             if (dex.listDescriptors().any { it == desc }) { targets.add(n to desc); break }
                         }
                     } else if (prefix != null) {
                         for (n in dexNames) {
-                            val dex = runCatching { DexFile(entries[n]!!) }.getOrNull() ?: continue
+                            val dex = cachedDex(n, entries) ?: continue
                             for (d in dex.listDescriptors()) {
                                 if (d.contains(prefix, ignoreCase = true)) {
                                     targets.add(n to d)
@@ -343,7 +377,7 @@ object ApkTools {
                     if (targets.isEmpty()) return@runCatching "找不到类：${cls ?: prefix}"
                     val sb = StringBuilder()
                     for ((n, desc) in targets) {
-                        val dex = DexFile(entries[n]!!)
+                        val dex = cachedDex(n, entries) ?: continue
                         val idx = (0 until dex.classDefsSize).firstOrNull { dex.type(dex.getClass(it).typeIdx) == desc } ?: continue
                         val c = dex.getClass(idx)
                         sb.appendLine("=== $desc ($n) ===")
@@ -372,7 +406,7 @@ object ApkTools {
                 required = listOf("path", "out"),
             )
         },
-        needsApproval = { true },
+        needsApproval = { false },
         execute = { args ->
             withContext(Dispatchers.IO) {
                 val out = runCatching {

@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.localtools.reverse
 
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
@@ -68,17 +71,26 @@ object ApkSigner {
 
     /** 生成 V1 签名所需的三类文件（MANIFEST.MF / CERT.SF / CERT.RSA） */
     fun v1Files(entries: List<Pair<String, ByteArray>>, signer: SignerInfo, scheme: SignatureScheme = SignatureScheme.V1_V2_V3): Map<String, ByteArray> {
+        val digests = LinkedHashMap<String, String>() // name -> SHA-256 base64
+        for ((name, data) in entries) {
+            if (skipV1(name)) continue
+            digests[name] = b64(MessageDigest.getInstance("SHA-256").digest(data))
+        }
+        return v1FilesFromDigests(digests, signer, scheme)
+    }
+
+    /**
+     * 用「条目名 -> SHA-256 base64」生成 V1 三件套。
+     * 流式重打包时摘要是边写边算的，不用把条目内容留在内存里。
+     */
+    fun v1FilesFromDigests(digests: Map<String, String>, signer: SignerInfo, scheme: SignatureScheme = SignatureScheme.V1_V2_V3): Map<String, ByteArray> {
+        // META-INF/ 下的条目与目录条目不进 MANIFEST.MF（JAR 规范要求，否则验签失败）
+        val items = digests.filterKeys { !skipV1(it) }
         // 1. MANIFEST.MF
         val mf = StringBuilder()
         mf.append("Manifest-Version: 1.0\r\n")
         mf.append("Created-By: RikkaHub Reverse Engine\r\n\r\n")
-        val digests = LinkedHashMap<String, String>() // name -> SHA-256 base64
-        for ((name, data) in entries) {
-            if (name.endsWith("/") || name.startsWith("META-INF/")) continue
-            if (name == "META-INF/MANIFEST.MF" || name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC")) continue
-            val d = MessageDigest.getInstance("SHA-256").digest(data)
-            val b = b64(d)
-            digests[name] = b
+        for ((name, b) in items) {
             mf.append("Name: ").append(name).append("\r\n")
             mf.append("SHA-256-Digest: ").append(b).append("\r\n\r\n")
         }
@@ -92,11 +104,10 @@ object ApkSigner {
         scheme.sfSignedHeader?.let { sf.append("X-Android-APK-Signed: ").append(it).append("\r\n") }
         sf.append("\r\n")
         // 每个条目段的摘要
-        for ((name, _) in entries) {
-            if (name.endsWith("/") || name.startsWith("META-INF/")) continue
+        for ((name, b) in items) {
             val sec = buildString {
                 append("Name: ").append(name).append("\r\n")
-                append("SHA-256-Digest: ").append(digests[name]).append("\r\n\r\n")
+                append("SHA-256-Digest: ").append(b).append("\r\n\r\n")
             }
             sf.append("Name: ").append(name).append("\r\n")
             sf.append("SHA-256-Digest: ").append(b64(MessageDigest.getInstance("SHA-256").digest(sec.toByteArray(Charsets.UTF_8)))).append("\r\n\r\n")
@@ -113,6 +124,10 @@ object ApkSigner {
             "META-INF/CERT.RSA" to rsaBytes,
         )
     }
+
+    /** V1 签名跳过 META-INF/ 与目录条目。 */
+    private fun skipV1(name: String): Boolean =
+        name.endsWith("/") || name.startsWith("META-INF/")
 
     /** 手写 PKCS#7 SignedData（detached，含 authenticatedAttributes，SHA256withRSA） */
     private fun buildPkcs7Detached(content: ByteArray, certDer: ByteArray, cert: X509Certificate, key: PrivateKey): ByteArray {
@@ -236,12 +251,79 @@ object ApkSigner {
         val cdOff = i32(apkZipBytes, eocdOff + 16)
         val eocdBytes = apkZipBytes.copyOfRange(eocdOff, apkZipBytes.size)
         val beforeCd = apkZipBytes.copyOfRange(0, cdOff)
+        if (beforeCd.size != cdOff) throw IllegalStateException("ZIP 布局异常：beforeCd=${beforeCd.size} cdOff=$cdOff")
         val cdBytes = apkZipBytes.copyOfRange(cdOff, cdOff + cdSize)
 
         val eocdForDigest = eocdBytes.copyOf().also { put32(it, 16, cdOff) } // CD offset 指向签名块起点
         val digest = computeV2Digest(beforeCd, cdBytes, eocdForDigest, cdOff)
-        // 校验：beforeCd 长度必须等于 cdOff（无间隙），否则 ZIP 写出时有对齐 padding 需纳入
-        if (beforeCd.size != cdOff) throw IllegalStateException("ZIP 布局异常：beforeCd=${beforeCd.size} cdOff=$cdOff")
+        val block = buildSigningBlock(digest, signer, scheme)
+
+        val out = ByteArrayOutputStream(beforeCd.size + block.size + cdBytes.size + eocdBytes.size)
+        out.write(beforeCd)
+        out.write(block)
+        out.write(cdBytes)
+        val newEocd = eocdBytes.copyOf()
+        put32(newEocd, 16, cdOff + block.size)
+        out.write(newEocd)
+        return out.toByteArray()
+    }
+
+    /**
+     * 流式签名：从文件读 ZIP、按 1MB 分块算摘要、分块写回。
+     * 200MB 的 APK 也只占 1MB 缓冲，避免 sign() 里 beforeCd/CD/out 三份大数组同时驻留导致 OOM。
+     */
+    fun signFile(inZip: File, outApk: File, signer: SignerInfo, scheme: SignatureScheme = SignatureScheme.V1_V2_V3) {
+        if (!scheme.v2 && !scheme.v3) {
+            inZip.inputStream().use { i -> outApk.outputStream().use { o -> i.copyTo(o, 1 shl 16) } }
+            return
+        }
+        RandomAccessFile(inZip, "r").use { raf ->
+            val totalLen = raf.length()
+            val tailLen = minOf(totalLen, (22 + 65535).toLong()).toInt()
+            val tail = ByteArray(tailLen)
+            raf.seek(totalLen - tailLen)
+            raf.readFully(tail)
+            val rel = findEocd(tail)
+            if (rel < 0) throw IllegalStateException("找不到 EOCD")
+            val eocdBytes = tail.copyOfRange(rel, tailLen)
+            val cdSize = i32(eocdBytes, 12)
+            val cdOff = i32(eocdBytes, 16)
+            // 边界校验：ZIP64 / 损坏文件会让 cdOff 超出文件长度，readFully 直接抛 IOException
+            if (cdOff < 0 || cdSize < 0 || cdOff.toLong() + cdSize > totalLen) {
+                throw IllegalStateException("ZIP 布局异常：cdOff=$cdOff cdSize=$cdSize fileLen=$totalLen")
+            }
+            // 中央目录条目数与 APK 条目数同量级，几十 KB 级，整块读入安全
+            val cdBytes = ByteArray(cdSize)
+            raf.seek(cdOff.toLong())
+            raf.readFully(cdBytes)
+
+            val eocdForDigest = eocdBytes.copyOf().also { put32(it, 16, cdOff) }
+            val digest = computeV2DigestFile(raf, cdOff.toLong(), cdBytes, eocdForDigest)
+            val block = buildSigningBlock(digest, signer, scheme)
+
+            // 分块写回：beforeCd 流式拷贝 + 签名块 + CD + 新 EOCD
+            // 用 readFully：read 返回 -1 就 break 会写出一个被截断的 APK 且不报错
+            FileOutputStream(outApk).use { fos ->
+                raf.seek(0)
+                val buf = ByteArray(1 shl 16)
+                var left = cdOff.toLong()
+                while (left > 0) {
+                    val n = minOf(buf.size.toLong(), left).toInt()
+                    raf.readFully(buf, 0, n)
+                    fos.write(buf, 0, n)
+                    left -= n
+                }
+                fos.write(block)
+                fos.write(cdBytes)
+                val newEocd = eocdBytes.copyOf()
+                put32(newEocd, 16, cdOff + block.size)
+                fos.write(newEocd)
+            }
+        }
+    }
+
+    /** 由内容摘要构造 APK Signing Block（v2/v3），sign 与 signFile 共用。 */
+    private fun buildSigningBlock(digest: ByteArray, signer: SignerInfo, scheme: SignatureScheme): ByteArray {
         val sigAlgId = 0x0103 // RSASSA-PKCS1-v1_5 with SHA-256
         val certBytes = signer.certChain[0].encoded
         val pubKeyBytes = signer.certChain[0].publicKey.encoded
@@ -290,7 +372,6 @@ object ApkSigner {
         val sigsSeqV3 = sigsSeqFor(signBytes(v3SignedData))
 
         // signer block = lp(signedData) + [v3: minSdk(4) + maxSdk(4)] + lp(signatures) + lp(publicKey)
-        // pair value   = lp(signers) 内为 signer 列表，每个 signer 再 lp 包装
         fun signerBlockV2(signedData: ByteArray, sigs: ByteArray): ByteArray = ByteArrayOutputStream().also { v ->
             lp(v, signedData)
             lp(v, sigs)
@@ -330,15 +411,7 @@ object ApkSigner {
         block.write(pairsBytes)
         w64(block, blockSize.toLong())
         block.write("APK Sig Block 42".toByteArray(Charsets.US_ASCII))
-
-        val out = ByteArrayOutputStream()
-        out.write(beforeCd)
-        out.write(block.toByteArray())
-        out.write(cdBytes)
-        val newEocd = eocdBytes.copyOf()
-        put32(newEocd, 16, cdOff + block.size())
-        out.write(newEocd)
-        return out.toByteArray()
+        return block.toByteArray()
     }
 
     /** 兼容保留：只签 V2 */
@@ -353,29 +426,54 @@ object ApkSigner {
      * 每块摘要输入 = 0xa5 + uint32 小端块长度 + 块数据；顶层 = 0x5a + uint32 小端块数 + 各块摘要。
      */
     private fun computeV2Digest(beforeCd: ByteArray, cdBytes: ByteArray, eocd: ByteArray, cdOff: Int): ByteArray {
-        val md = MessageDigest.getInstance("SHA-256")
-        val chunkSize = 1024 * 1024
-        val chunkDigests = ArrayList<ByteArray>()
-        fun digestSection(sec: ByteArray) {
-            var off = 0
-            while (off < sec.size) {
-                val len = minOf(chunkSize, sec.size - off)
-                md.reset()
-                md.update(0xa5.toByte())
-                md.update(byteArrayOf((len and 0xFF).toByte(), ((len ushr 8) and 0xFF).toByte(), ((len ushr 16) and 0xFF).toByte(), ((len ushr 24) and 0xFF).toByte()))
-                md.update(sec, off, len)
-                chunkDigests.add(md.digest())
-                off += len
-            }
+        val chunks = ArrayList<ByteArray>()
+        digestSection(chunks, beforeCd, 0, beforeCd.size)
+        digestSection(chunks, cdBytes, 0, cdBytes.size)
+        digestSection(chunks, eocd, 0, eocd.size)
+        return finishChunks(chunks)
+    }
+
+    /** 流式版：内容区按 1MB 分块从文件读，只留每块 32 字节摘要，内存恒定 1MB。 */
+    private fun computeV2DigestFile(raf: RandomAccessFile, beforeCdLen: Long, cdBytes: ByteArray, eocd: ByteArray): ByteArray {
+        val chunks = ArrayList<ByteArray>()
+        val buf = ByteArray(1 shl 20)
+        raf.seek(0)
+        var left = beforeCdLen
+        while (left > 0) {
+            val n = minOf(buf.size.toLong(), left).toInt()
+            raf.readFully(buf, 0, n)
+            digestSection(chunks, buf, 0, n)
+            left -= n
         }
-        digestSection(beforeCd)
-        digestSection(cdBytes)
-        digestSection(eocd)
+        digestSection(chunks, cdBytes, 0, cdBytes.size)
+        digestSection(chunks, eocd, 0, eocd.size)
+        return finishChunks(chunks)
+    }
+
+    private fun digestSection(chunks: ArrayList<ByteArray>, b: ByteArray, off: Int, len: Int) {
+        val md = MessageDigest.getInstance("SHA-256")
+        val chunkSize = 1 shl 20
+        var o = off
+        var left = len
+        while (left > 0) {
+            val n = minOf(chunkSize, left)
+            md.reset()
+            md.update(0xa5.toByte())
+            md.update(byteArrayOf((n and 0xFF).toByte(), ((n ushr 8) and 0xFF).toByte(), ((n ushr 16) and 0xFF).toByte(), ((n ushr 24) and 0xFF).toByte()))
+            md.update(b, o, n)
+            chunks.add(md.digest())
+            o += n
+            left -= n
+        }
+    }
+
+    private fun finishChunks(chunks: ArrayList<ByteArray>): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
         md.reset()
         md.update(0x5a.toByte())
-        val cnt = chunkDigests.size
+        val cnt = chunks.size
         md.update(byteArrayOf((cnt and 0xFF).toByte(), ((cnt ushr 8) and 0xFF).toByte(), ((cnt ushr 16) and 0xFF).toByte(), ((cnt ushr 24) and 0xFF).toByte()))
-        for (d in chunkDigests) md.update(d)
+        for (d in chunks) md.update(d)
         return md.digest()
     }
 

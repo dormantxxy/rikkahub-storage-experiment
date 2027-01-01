@@ -64,6 +64,8 @@ object ApkTools {
         try {
             block()
         } finally {
+            // 工具调用结束即回收 DEX 缓存，避免十几 MB 的 DEX 字节长期驻留堆里
+            runCatching { clearDexCache() }
             runCatching { android.os.Process.setThreadPriority(tid, old) }
         }
     }
@@ -118,9 +120,10 @@ object ApkTools {
         // DEX
         val dexNames = names.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
         sb.appendLine("DEX: ${dexNames.joinToString(", ")}")
-        val dexBytes = ApkPackager.readEntries(f.absolutePath) { n -> n in dexNames }
+        // 逐个 DEX 取，不一次性把全部 dex 解压进堆（大 APK 有十几个 dex）。
+        // 只读 header 里的 classDefsSize，不碰 listDescriptors()——那会 lazy 构建 1.7 万条描述符字符串
         val totalClasses = dexNames.sumOf { n ->
-            (cachedDex(n, dexBytes)?.listDescriptors()?.size) ?: 0
+            dexOf(f, n)?.classDefsSize ?: 0
         }
         sb.appendLine("类总数: $totalClasses")
 
@@ -210,15 +213,16 @@ object ApkTools {
         // 只解压本次 view 需要的条目：全量解压 16MB APK 会占几十 MB 并触发频繁 GC，UI 卡死
         val names = ApkPackager.listEntryNames(f.absolutePath)
         val dexNamesAll = names.filter { it.matches(Regex("classes\\d*\\.dex")) }.sorted()
-        val needDex = view == "classes" || view == "search" || view == "strings"
-        val wanted: (String) -> Boolean = when {
-            needDex -> { n -> n.matches(Regex("classes\\d*\\.dex")) }
-            view == "resources" -> { n -> n == "resources.arsc" }
-            view == "manifest" -> { n -> n == "AndroidManifest.xml" }
-            view == "entry" -> { n -> n == (o["name"].text() ?: "") }
+        // 只解压本次 view 真正要的单个条目。
+        // classes/search/strings 的 dex 走 dexOf 按需读；entry 走 readEntryHead 只读开头（大条目不能整块进堆）
+        val wanted: (String) -> Boolean = when (view) {
+            "resources" -> { n -> n == "resources.arsc" }
+            "manifest" -> { n -> n == "AndroidManifest.xml" }
             else -> { _ -> false }
         }
-        val entries = ApkPackager.readEntries(f.absolutePath, wanted)
+        val entries: Map<String, ByteArray> = if (view == "resources" || view == "manifest") {
+            ApkPackager.readEntries(f.absolutePath, wanted)
+        } else emptyMap()
         return when (view) {
             "classes" -> {
                 // 流式两趟：不把 1.7 万个类名全部物化成列表再过滤
@@ -227,7 +231,7 @@ object ApkTools {
                 var total = 0
                 val page = ArrayList<String>()
                 for (n in selectDex(dexNamesAll, dexFilter)) {
-                    val dex = cachedDex(n, entries) ?: continue
+                    val dex = dexOf(f, n) ?: continue
                     for (d in dex.listDescriptors()) {
                         if (prefix.isNotEmpty() && !d.contains(prefix, ignoreCase = true)) continue
                         if (total >= offset && page.size < limit) page.add(d)
@@ -251,13 +255,14 @@ object ApkTools {
                 }
                 val dexNames = selectDex(dexNamesAll, o["dex"].text())
                 outer@ for (n in dexNames) {
-                    val dex = cachedDex(n, entries) ?: continue
+                    val dex = dexOf(f, n) ?: continue
                     for (idx in 0 until dex.classDefsSize) {
-                        val c = runCatching { dex.getClass(idx) }.getOrNull() ?: continue
-                        if (c.descriptor.contains(q, ignoreCase = true)) hit("$n 类 ${c.descriptor}")
-                        for (m in c.directMethods + c.virtualMethods) {
-                            val md = runCatching { dex.method(m.methodIdx) }.getOrNull() ?: continue
-                            if (md.name.contains(q, ignoreCase = true)) hit("$n 方法 ${c.descriptor}->${md.name}")
+                        // 只取描述符与方法下标，不解析方法体：完整 getClass 会把 1.7 万个类的指令全解析出来导致 OOM
+                        val (desc, methodIdx) = runCatching { dex.classSummary(idx) }.getOrNull() ?: continue
+                        if (desc.contains(q, ignoreCase = true)) hit("$n 类 $desc")
+                        for (mi in methodIdx) {
+                            val md = runCatching { dex.method(mi) }.getOrNull() ?: continue
+                            if (md.name.contains(q, ignoreCase = true)) hit("$n 方法 $desc->${md.name}")
                         }
                         if (total >= offset + limit) break@outer
                     }
@@ -275,12 +280,24 @@ object ApkTools {
                 var total = 0
                 val page = ArrayList<String>()
                 for (n in dexNames) {
-                    val dex = cachedDex(n, entries) ?: continue
-                    for (i in 0 until dex.stringIdsSize) {
-                        val s = dex.str(i)
-                        if (q != null && !s.contains(q, ignoreCase = true)) continue
-                        if (total >= offset && page.size < limit) page.add(s)
-                        total++
+                    val dex = dexOf(f, n) ?: continue
+                    if (q == null) {
+                        // 无过滤条件：总数就是 stringIdsSize，只解码本页那几条，
+                        // 不用把十几万条字符串全解码一遍（解码是热点操作）
+                        val base = total
+                        val cnt = dex.stringIdsSize
+                        for (i in 0 until cnt) {
+                            val g = base + i
+                            if (g >= offset && page.size < limit) page.add(dex.str(i))
+                        }
+                        total += cnt
+                    } else {
+                        for (i in 0 until dex.stringIdsSize) {
+                            val s = dex.str(i)
+                            if (!s.contains(q, ignoreCase = true)) continue
+                            if (total >= offset && page.size < limit) page.add(s)
+                            total++
+                        }
                     }
                 }
                 buildString {
@@ -313,17 +330,24 @@ object ApkTools {
             }
             "entry" -> {
                 val name = o["name"].text() ?: return "entry 需要 name"
-                val data = entries[name] ?: return "条目不存在：$name"
+                // 大条目只读开头：读一个 50MB 的 lib.so 整块进堆没意义，预览只要前几 KB
+                val headLimit = 64 * 1024
+                val head = entries[name]?.let { it to it.size.toLong() }
+                    ?: ApkPackager.readEntryHead(f.absolutePath, name, headLimit)
+                    ?: return "条目不存在：$name"
+                val (data, fullSize) = head
                 val isText = data.all { b ->
                     val v = b.toInt() and 0xFF
                     v == 0x09 || v == 0x0A || v == 0x0D || v in 0x20..0x7E || v >= 0x80
                 }
+                val truncated = fullSize > data.size
                 if (name.endsWith(".xml") && data.size >= 8 && (data[0].toInt() and 0xFF) == 0x03 && (data[1].toInt() and 0xFF) == 0x00) {
-                    "（二进制 AXML，用 view=manifest 或 apk_build 处理）\n" + runCatching { Axmler.decode(data) }.getOrElse { "解码失败" }
+                    if (truncated) "二进制 AXML 共 $fullSize bytes，超过预览上限，用 view=manifest 看完整解码"
+                    else "（二进制 AXML，用 view=manifest 或 apk_build 处理）\n" + runCatching { Axmler.decode(data) }.getOrElse { "解码失败" }
                 } else if (isText) {
-                    String(data, Charsets.UTF_8).take(8192)
+                    String(data, Charsets.UTF_8).take(8192) + if (truncated) "\n… (共 $fullSize bytes，仅显示开头)" else ""
                 } else {
-                    "二进制条目 ${data.size} bytes，前 64 字节 hex:\n" + data.take(64).joinToString(" ") { "%02x".format(it) }
+                    "二进制条目 $fullSize bytes，前 64 字节 hex:\n" + data.take(64).joinToString(" ") { "%02x".format(it) }
                 }
             }
             else -> "未知 view=$view（可选 classes/search/strings/resources/manifest/entry）"
@@ -334,18 +358,59 @@ object ApkTools {
         if (dex == null) all else all.filter { it == dex || it == "classes$dex.dex" || it == "classes${dex}.dex" }
 
     // ==================== DEX 解析缓存 ====================
-    // 每次调用都重新解析 16917 个类的 DEX 是卡顿主因，按「路径+mtime+大小+条目名」缓存解析结果
-    private val dexCache = LinkedHashMap<String, DexFile>()
-    private const val DEX_CACHE_MAX = 4
+    // 一次工具调用内复用 DEX 解析结果，调用结束由 heavy 的 finally 回收，不在进程里长期驻留。
+    // 关键：按需只解压「当前这一个」DEX，不把 APK 里十几个 DEX 一次全读进堆——
+    // 200MB 的 APK 有十几个 dex，全解压就是上百 MB，必 OOM。
+    private val dexCache = object : LinkedHashMap<String, DexFile>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DexFile>?): Boolean = false
+    }
+    private var dexCacheOwner = ""      // 当前缓存属于哪个 APK
+    private var dexCacheBytes = 0L      // 已缓存的 DEX 字节数
+    private var dexCacheBudget = 0L     // 预算，按 APK 大小浮动
 
-    private fun cachedDex(name: String, entries: Map<String, ByteArray>): DexFile? {
-        val bytes = entries[name] ?: return null
-        val key = "$name:${bytes.size}:${bytes.contentHashCode()}"
-        dexCache[key]?.let { return it }
+    /** 预算按 APK 大小浮动：dex 解压后约 APK 的 1.2 倍，取 2 倍，再按堆的 1/4 封顶，夹在 8–64MB。 */
+    private fun dexBudgetOf(apk: File): Long {
+        val heapCap = Runtime.getRuntime().maxMemory() / 4
+        return (apk.length() * 2).coerceAtMost(heapCap).coerceIn(8L shl 20, 64L shl 20)
+    }
+
+    /** 按名取 DEX：命中缓存直接用，未命中只解压这一个条目。 */
+    private fun dexOf(apk: File, name: String): DexFile? {
+        synchronized(dexCache) {
+            // 换了 APK 就整批丢弃，避免两个 APK 的 DEX 同时留在内存里
+            if (dexCacheOwner != apk.absolutePath) {
+                dexCache.clear()
+                dexCacheBytes = 0L
+                dexCacheOwner = apk.absolutePath
+                dexCacheBudget = dexBudgetOf(apk)
+            }
+            dexCache[name]?.let { return it }
+        }
+        val bytes = ApkPackager.readEntry(apk.absolutePath, name) ?: return null
         val dex = runCatching { DexFile(bytes) }.getOrNull() ?: return null
-        if (dexCache.size >= DEX_CACHE_MAX) dexCache.clear()
-        dexCache[key] = dex
+        synchronized(dexCache) {
+            // 单个 DEX 超过预算就不缓存（本次用完即丢），保证峰值不超过预算
+            if (bytes.size <= dexCacheBudget) {
+                // LRU 淘汰最老条目，直到腾得出空间（替换掉原来「超预算整批清空」的反复抖动）
+                while (dexCacheBytes + bytes.size > dexCacheBudget && dexCache.isNotEmpty()) {
+                    val k = dexCache.keys.firstOrNull() ?: break
+                    dexCache.remove(k)?.let { dexCacheBytes -= it.data.size }
+                }
+                dexCache[name] = dex
+                dexCacheBytes += bytes.size
+            }
+        }
         return dex
+    }
+
+    /** 回收 DEX 缓存。每次工具调用结束都会走这里，缓存不在进程里常驻。 */
+    private fun clearDexCache() {
+        synchronized(dexCache) {
+            dexCache.clear()
+            dexCacheBytes = 0L
+            dexCacheOwner = ""
+            dexCacheBudget = 0L
+        }
     }
 
     // ==================== 工具 3：apk_smali ====================
@@ -375,22 +440,24 @@ object ApkTools {
                     val cls = o["class"].text()
                     val prefix = o["prefix"].text()
                     val limit = (o["limit"].int() ?: 3).coerceIn(1, 50)
-                    // 只解压 dex 条目，避免全量解压导致卡顿
-                    val entries = ApkPackager.readEntries(f.absolutePath) { n -> n.matches(Regex("classes\\d*\\.dex")) }
-                    val dexNames = entries.keys.sorted()
-                    val targets = ArrayList<Pair<String, String>>() // (dexName, classDesc)
+                    // 只列 dex 条目名，内容由 dexOf 按需单个解压（大 APK 十几个 dex 全解压会 OOM）
+                    val dexNames = ApkPackager.listEntryNames(f.absolutePath)
+                        .filter { it.matches(Regex("classes\\d*\\.dex")) }
+                        .sorted()
+                    // 带 DexFile 引用，后面反汇编直接用，不再重复 dexOf（大 APK 会重复解压同一个 dex）
+                    val targets = ArrayList<Triple<String, String, DexFile>>() // (dexName, classDesc, dex)
                     if (cls != null) {
                         val desc = if (cls.startsWith("L")) cls else "L$cls;"
                         for (n in dexNames) {
-                            val dex = cachedDex(n, entries) ?: continue
-                            if (dex.listDescriptors().any { it == desc }) { targets.add(n to desc); break }
+                            val dex = dexOf(f, n) ?: continue
+                            if (dex.classIndexByDescriptor(desc) >= 0) { targets.add(Triple(n, desc, dex)); break }
                         }
                     } else if (prefix != null) {
                         for (n in dexNames) {
-                            val dex = cachedDex(n, entries) ?: continue
+                            val dex = dexOf(f, n) ?: continue
                             for (d in dex.listDescriptors()) {
                                 if (d.contains(prefix, ignoreCase = true)) {
-                                    targets.add(n to d)
+                                    targets.add(Triple(n, d, dex))
                                     if (targets.size >= limit) break
                                 }
                             }
@@ -402,9 +469,8 @@ object ApkTools {
                     val cap = 256 * 1024
                     val sb = StringBuilder()
                     var dropped = 0
-                    for ((n, desc) in targets) {
+                    for ((n, desc, dex) in targets) {
                         if (sb.length >= cap) { dropped++; continue }
-                        val dex = cachedDex(n, entries) ?: continue
                         val idx = dex.classIndexByDescriptor(desc)
                         if (idx < 0) continue
                         val c = dex.getClass(idx)
@@ -483,7 +549,8 @@ object ApkTools {
                     val certDer = context.assets.open("apk_signer_cert.der").use { it.readBytes() }
                     val signer = ApkSigner.loadDerKey(keyDer, certDer)
 
-                    val result = ApkPackager.buildSignedApk(
+                    // 流式重打包：边读边写，峰值内存与 APK 大小无关（大 APK 也能改）
+                    val result = ApkPackager.buildSignedApkToFile(
                         srcApkPath = src.absolutePath,
                         outApkPath = dst.absolutePath,
                         replacements = replacements,
@@ -493,7 +560,7 @@ object ApkTools {
                     )
                     buildString {
                         appendLine("已生成: ${dst.absolutePath}")
-                        appendLine("大小: ${result.apkBytes.size} bytes, 条目: ${result.entryCount}")
+                        appendLine("大小: ${result.outSize} bytes, 条目: ${result.entryCount}")
                         appendLine("签名: ${scheme.label} (v1=${result.signedV1} v2=${result.signedV2} v3=${result.signedV3})")
                         appendLine("替换 ${replacements.size} 个条目, 删除 ${removed.size} 个条目")
                     }.trimEnd()

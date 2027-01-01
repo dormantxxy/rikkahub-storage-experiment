@@ -9,6 +9,10 @@ import java.util.TreeSet
 class DexFile(val data: ByteArray) {
 
     companion object {
+        /** 字符串与类结构的缓存上限，超过后按 LRU 淘汰。 */
+        private const val STR_CACHE_MAX = 4096
+        private const val KLASS_CACHE_MAX = 32
+
         fun u16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
         fun i32(b: ByteArray, o: Int): Int = u16(b, o) or (u16(b, o + 2) shl 16)
 
@@ -145,11 +149,20 @@ class DexFile(val data: ByteArray) {
     val classDefsSize: Int = i32(data, 0x60)
     val classDefsOff: Int = i32(data, 0x64)
 
-    private val strCache = HashMap<Int, String>()
+    /**
+     * 字符串缓存做上限（LRU）：strings 视图会遍历几十万条字符串，
+     * 无上限缓存会把整个字符串池常驻堆里，3 个 DEX 叠加后直接 OOM。
+     */
+    private val strCache = object : LinkedHashMap<Int, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean = size > STR_CACHE_MAX
+    }
 
     fun str(i: Int): String {
         if (i !in 0 until stringIdsSize) return "s@$i"
-        return strCache.getOrPut(i) { readMutf8(data, i32(data, stringIdsOff + i * 4)) }
+        strCache[i]?.let { return it }
+        val v = readMutf8(data, i32(data, stringIdsOff + i * 4))
+        strCache[i] = v
+        return v
     }
 
     fun type(i: Int): String = if (i in 0 until typeIdsSize) str(i32(data, typeIdsOff + i * 4)) else "Lunk$i;"
@@ -225,7 +238,50 @@ class DexFile(val data: ByteArray) {
     /** O(1) 按描述符取 classDef 下标，找不到返回 -1。 */
     fun classIndexByDescriptor(desc: String): Int = descriptorIndexCache[desc] ?: -1
 
-    private val klassCache = HashMap<Int, Klass>()
+    /**
+     * 类结构缓存做上限（LRU）：search 视图会扫过 1.7 万个类，
+     * 每个 Klass 还带着全部方法的指令数组，无上限缓存必然 OOM。
+     */
+    private val klassCache = object : LinkedHashMap<Int, Klass>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Klass>?): Boolean = size > KLASS_CACHE_MAX
+    }
+
+    /**
+     * 轻量取类的描述符与所有方法下标（methodIdx），完全不解析方法体。
+     * search 视图只需要类名和方法名，走完整 [getClass] 会把 1.7 万个类的指令全部解析出来。
+     */
+    fun classSummary(index: Int): Pair<String, IntArray> {
+        val o = classDefsOff + index * 32
+        val desc = type(i32(data, o))
+        val cdOff = i32(data, o + 24)
+        if (cdOff == 0) return desc to IntArray(0)
+        var p = cdOff
+        val sc = uleb(data, p).also { p = it.second }.first
+        val ic = uleb(data, p).also { p = it.second }.first
+        val dc = uleb(data, p).also { p = it.second }.first
+        val vc = uleb(data, p).also { p = it.second }.first
+        repeat(sc) { p = uleb(data, p).second; p = uleb(data, p).second }
+        repeat(ic) { p = uleb(data, p).second; p = uleb(data, p).second }
+        val out = IntArray(dc + vc)
+        var n = 0
+        var mIdx = 0
+        repeat(dc) {
+            val d = uleb(data, p).also { p = it.second }.first
+            p = uleb(data, p).second
+            p = uleb(data, p).second
+            mIdx += d
+            out[n++] = mIdx
+        }
+        mIdx = 0
+        repeat(vc) {
+            val d = uleb(data, p).also { p = it.second }.first
+            p = uleb(data, p).second
+            p = uleb(data, p).second
+            mIdx += d
+            out[n++] = mIdx
+        }
+        return desc to out
+    }
 
     fun getClass(index: Int): Klass = klassCache.getOrPut(index) {
         val o = classDefsOff + index * 32

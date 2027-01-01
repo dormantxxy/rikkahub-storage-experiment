@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.localtools.reverse
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -12,7 +14,7 @@ import java.util.zip.ZipOutputStream
  */
 object ApkPackager {
 
-    class BuildResult(val apkBytes: ByteArray, val entryCount: Int, val signedV1: Boolean, val signedV2: Boolean, val signedV3: Boolean = false, val scheme: ApkSigner.SignatureScheme? = null)
+    class BuildResult(val apkBytes: ByteArray, val entryCount: Int, val signedV1: Boolean, val signedV2: Boolean, val signedV3: Boolean = false, val scheme: ApkSigner.SignatureScheme? = null, val outSize: Long = apkBytes.size.toLong())
 
     /** 读取 ZIP 全部条目（保序） */
     /**
@@ -51,6 +53,32 @@ object ApkPackager {
         ZipFile(apkPath).use { zf ->
             val e = zf.getEntry(name) ?: return null
             return zf.getInputStream(e).readBytes()
+        }
+    }
+
+    /**
+     * 只读条目开头的 [maxBytes] 字节（解压后），用于预览大条目。
+     * 读一个 50MB 的 lib.so 整块进堆没意义，预览只需要开头那点。
+     */
+    fun readEntryHead(apkPath: String, name: String, maxBytes: Int): Pair<ByteArray, Long>? {
+        ZipFile(apkPath).use { zf ->
+            val e = zf.getEntry(name) ?: return null
+            val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+            val buf = ByteArray(1 shl 14)
+            var total = 0L
+            zf.getInputStream(e).use { ins ->
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    val room = maxBytes - out.size()
+                    if (room > 0) out.write(buf, 0, minOf(n, room))
+                    // 已经拿够预览又知道了总量，继续读完只为统计大小会白耗 CPU，
+                    // 用 entry.size（未压缩大小）更准
+                    if (out.size() >= maxBytes) { total = maxOf(total, e.size); break }
+                }
+            }
+            return out.toByteArray() to total
         }
     }
 
@@ -130,4 +158,128 @@ object ApkPackager {
         File(outApkPath).writeBytes(result.apkBytes)
         return result
     }
+
+    /**
+     * 端到端流式重打包：边读原 APK 边写临时 ZIP，逐个条目算 SHA-256（不把条目内容留在内存），
+     * 写完再追加 V1 三件套，最后流式签名到 outApkPath。
+     *
+     * 与 [buildSignedApk] 的区别：峰值内存恒定为 64KB 级缓冲 + 用户改动的条目，
+     * 200MB 的 APK 也不会因为「全量条目 + 完整 ZIP + beforeCd + out」四份大数组同时驻留而 OOM。
+     */
+    fun buildSignedApkToFile(
+        srcApkPath: String, outApkPath: String,
+        replacements: Map<String, ByteArray> = emptyMap(),
+        removed: Set<String> = emptySet(),
+        signer: ApkSigner.SignerInfo? = null,
+        scheme: ApkSigner.SignatureScheme = ApkSigner.SignatureScheme.V1_V2_V3,
+        storeExts: Set<String> = setOf("arsc"),
+    ): BuildResult {
+        val src = File(srcApkPath)
+        val out = File(outApkPath)
+        out.parentFile?.mkdirs()
+        // 临时 ZIP 放输出同目录，避免跨分区拷贝；签名完成即删除
+        val tmpZip = File(out.parentFile ?: File("."), ".tmp-${out.name}.zip")
+        val digests = LinkedHashMap<String, String>()   // name -> SHA-256 base64，V1 用
+        var entryCount = 0
+
+        // 内存里已有完整字节的条目（用户替换的内容、arsc、V1 三件套）走这里。
+        // STORED 必须带 crc/size，否则 ZipOutputStream 直接抛异常。
+        fun writeBytes(zos: ZipOutputStream, name: String, data: ByteArray) {
+            val entry = ZipEntry(name)
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in storeExts) {
+                entry.method = ZipEntry.STORED
+                entry.size = data.size.toLong()
+                entry.compressedSize = data.size.toLong()
+                entry.crc = CRC32().also { it.update(data) }.value
+            } else {
+                entry.method = ZipEntry.DEFLATED
+            }
+            zos.putNextEntry(entry)
+            zos.write(data)
+            zos.closeEntry()
+        }
+
+        try {
+            ZipFile(srcApkPath).use { zf ->
+                ZipOutputStream(java.io.BufferedOutputStream(FileOutputStream(tmpZip), 1 shl 16)).use { zos ->
+                    // 原条目（保序），跳过 removed 与旧 META-INF 签名文件
+                    val en = zf.entries()
+                    val written = HashSet<String>()
+                    while (en.hasMoreElements()) {
+                        val e = en.nextElement()
+                        if (e.isDirectory) continue
+                        val name = e.name
+                        if (name in removed) continue
+                        if (name.startsWith("META-INF/") && (name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC") || name == "META-INF/MANIFEST.MF")) continue
+                        written.add(name)
+                        val repl = replacements[name]
+                        if (repl != null) {
+                            writeBytes(zos, name, repl)
+                            digests[name] = b64Sha256(repl)
+                        } else {
+                            val ext = name.substringAfterLast('.', "").lowercase()
+                            if (ext in storeExts) {
+                                val bytes = zf.getInputStream(e).use { it.readBytes() }
+                                writeBytes(zos, name, bytes)
+                                digests[name] = b64Sha256(bytes)
+                            } else {
+                                // 流式拷贝 + 边算摘要，条目内容不进堆
+                                val entry = ZipEntry(name).also { it.method = ZipEntry.DEFLATED }
+                                zos.putNextEntry(entry)
+                                val md = MessageDigest.getInstance("SHA-256")
+                                val buf = ByteArray(1 shl 16)
+                                zf.getInputStream(e).use { ins ->
+                                    while (true) {
+                                        val n = ins.read(buf)
+                                        if (n <= 0) break
+                                        md.update(buf, 0, n)
+                                        zos.write(buf, 0, n)
+                                    }
+                                }
+                                zos.closeEntry()
+                                digests[name] = b64(md.digest())
+                            }
+                        }
+                        entryCount++
+                    }
+                    // 新增条目
+                    for ((name, data) in replacements) {
+                        if (name in written) continue
+                        writeBytes(zos, name, data)
+                        digests[name] = b64Sha256(data)
+                        entryCount++
+                    }
+                    // V1 三件套追加在最后（ZIP 允许，Android 认可）
+                    if (signer != null && scheme.v1) {
+                        val v1 = ApkSigner.v1FilesFromDigests(digests, signer, scheme)
+                        for ((name, data) in v1) {
+                            writeBytes(zos, name, data)
+                            entryCount++
+                        }
+                    }
+                }
+            }
+            // 流式签名
+            if (signer != null) {
+                ApkSigner.signFile(tmpZip, out, signer, scheme)
+            } else {
+                tmpZip.inputStream().use { i -> out.outputStream().use { o -> i.copyTo(o, 1 shl 16) } }
+            }
+        } finally {
+            runCatching { tmpZip.delete() }
+        }
+        return BuildResult(
+            apkBytes = ByteArray(0),
+            entryCount = entryCount,
+            signedV1 = signer != null && scheme.v1,
+            signedV2 = signer != null && scheme.v2,
+            signedV3 = signer != null && scheme.v3,
+            scheme = if (signer != null) scheme else null,
+            outSize = out.length(),
+        )
+    }
+
+    private fun b64(b: ByteArray) = java.util.Base64.getEncoder().encodeToString(b)
+    private fun b64Sha256(data: ByteArray) = b64(MessageDigest.getInstance("SHA-256").digest(data))
 }

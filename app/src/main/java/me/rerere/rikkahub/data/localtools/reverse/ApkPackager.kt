@@ -42,7 +42,8 @@ object ApkPackager {
         removed: Set<String> = emptySet(),
         signer: ApkSigner.SignerInfo? = null,
         scheme: ApkSigner.SignatureScheme = ApkSigner.SignatureScheme.V1_V2_V3,
-        storeExts: Set<String> = setOf("arsc", "so", "png", "jpg", "jpeg", "webp", "ogg", "mp3", "ttf", "otf", "dex"),
+        // 只有 resources.arsc 必须 STORED（Android 11+ V2 校验要求），dex/so 必须 DEFLATED，否则 APK 体积暴涨一倍
+        storeExts: Set<String> = setOf("arsc"),
     ): BuildResult {
         // 合并条目
         val merged = LinkedHashMap<String, ByteArray>()

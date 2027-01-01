@@ -66,22 +66,31 @@
 
 ## 💾 存储层重构
 
-- **正文存储**：每个会话一份 `data.jsonl`，内部每行一条节点的紧凑 JSON，配套 `index.json` 存节点顺序与 `[offset, length]` 偏移
-- **读**：一次 mmap 整个文件，按偏移直接切片解析，无逐文件 open/read/close 开销
-- **写**：只 append 内容变化的节点字节，再原子替换 `index.json`，崩溃只留未索引尾部字节
-- **压缩**：空洞率 > 25% 且 > 4MB 时后台重写文件并原子替换索引
-- **消息搜索**：FTS5 虚表 + `message_fts_rowid` 映射表，按会话增量更新索引
-- **数据库**：Room v35，启用 Requery SQLite 与 `libsimple` 扩展；遇到 `SQLITE_CORRUPT` 保留库文件不自动删库，避免对话丢失
+### 做了什么
+
+- **正文存储**：每个会话一份 `data.jsonl`，每行一条节点的紧凑 JSON；旁边 `index.json` 存节点顺序与每条的 `[offset, length]` 偏移。数据库只留会话元数据
+- **读**：一次 mmap 整个 `data.jsonl`，按偏移直接切片解析，不再逐行 SQL 查询
+- **写**：只把内容变化的节点字节 append 到文件末尾，旧字节自然成为空洞，再原子替换 `index.json`
+- **压缩**：空洞率 > 25% 且文件 > 4MB 时后台重写文件并原子替换索引
+- **消息搜索**：FTS5 虚表 `message_fts` + `message_fts_rowid` 映射表，按会话增量更新索引
 - **会话预览**：`ConversationEntity.preview` 列存最后一条消息摘要，升级时按会话回填
+- **数据库**：Room v35，启用 Requery SQLite 与 `libsimple` 扩展；遇到 `SQLITE_CORRUPT` 只记日志、保留库文件，不再自动删库
 
-## 🚀 下载
+### 对比官方：好处
 
-Releases 页面只保留最新构建：
+- 正文不进数据库。官方把整段 `messages` JSON 存在 `message_node` 表里，会话越长单行越大，改一个节点要重写整行，数据库体积和写入量都高
+- 读全量只要一次 mmap + 偏移切片，省掉逐行游标解析，长会话（几百节点）进会话更快
+- 写只 append 变更节点，不重写整段会话，流式输出时的写放大明显降低
+- 崩溃安全：最多留下未被索引引用的尾部字节，已索引的数据原封不动
+- 数据库损坏风险与对话正文解耦，DB 出问题不再连带丢对话
 
-- `app-github-arm64-v8a-release.apk`（绝大多数手机）
-- `app-github-universal-release.apk`
-- `app-github-x86_64-release.apk`（模拟器 / x86 设备）
-- `source-*.zip`（对应构建的完整源码）
+### 对比官方：代价
+
+- 正文与索引分成两个文件，一致性要自己维护；`index.json` 丢失或对不上会按行重扫 `data.jsonl` 重建（有兜底，但要花时间）
+- 空洞会累积，需要后台压缩重写，压缩期间有额外 IO 与 CPU 开销
+- 备份/恢复要多一层兼容：只带回 `data.jsonl` 时按行重建索引
+- 搜索索引与正文分离，FTS 一致性要自己维护（靠 `message_fts_rowid` 定位行）
+- 数据不在单个 SQLite 文件里，排查问题比官方直接查库麻烦
 
 ## 📖 使用提示
 

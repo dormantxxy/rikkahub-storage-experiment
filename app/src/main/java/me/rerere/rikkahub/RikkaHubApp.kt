@@ -1,6 +1,7 @@
 package me.rerere.rikkahub
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -66,6 +67,21 @@ const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
 class RikkaHubApp : Application() {
+    private fun clearMessageCache() {
+        runCatching { get<me.rerere.rikkahub.data.db.store.MessageFileStore>().clearAllCache() }
+            .onFailure { Log.w(TAG, "clearMessageCache failed", it) }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        clearMessageCache()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) clearMessageCache()
+    }
+
     override fun onCreate() {
         super.onCreate()
         // Restore files and settings before eager Koin singletons or workers can access them.

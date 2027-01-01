@@ -16,6 +16,7 @@ import me.rerere.rikkahub.data.db.dao.SourceUsage
 import me.rerere.rikkahub.data.db.dao.UsageBucket
 import me.rerere.rikkahub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkahub.data.db.store.ConversationLogStore
+import me.rerere.rikkahub.data.db.store.MessageFileStore
 import me.rerere.rikkahub.data.db.dao.UsageTotals
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -71,6 +72,7 @@ class StatsVM(
     private val usageRecordDAO: UsageRecordDAO,
     private val settingsStore: SettingsStore,
     private val logStore: ConversationLogStore,
+    private val messageFileStore: MessageFileStore,
 ) : ViewModel() {
 
     private val _stats = MutableStateFlow(AppStats())
@@ -118,7 +120,7 @@ class StatsVM(
         val totalConversations = conversationDAO.countAll()
         // 节点总数：countNodes 自己切到 IO 线程，只扫每行的 k/id 字段，不解码消息内容。
         // 全部会话加起来几十 MB，不能读完整内容，否则一个统计页就卡住低端机。
-        val totalMessages = logStore.countNodes()
+        val totalMessages = logStore.countNodes() + messageFileStore.countNodes()
         val launchCount = settingsStore.launchCountFlow.first()
 
         _stats.value = AppStats(

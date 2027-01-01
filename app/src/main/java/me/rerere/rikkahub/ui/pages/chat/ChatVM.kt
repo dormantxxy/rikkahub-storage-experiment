@@ -86,6 +86,10 @@ class ChatVM(
     var loadingOlder by mutableStateOf(false)
     val hasOlder: Boolean get() = chatService.getWindowStart(_conversationId) > 0
 
+    /** 搜索/收藏跳转：加载全量（优先走 128MB 缓存）并切到命中分支，返回目标节点下标（-1 表示不存在） */
+    suspend fun prepareJumpToNode(nodeId: kotlin.uuid.Uuid, messageId: kotlin.uuid.Uuid? = null): Int =
+        chatService.prepareJumpToNode(_conversationId, nodeId, messageId)
+
     /** 上滑加载更早的 10 条 */
     fun loadOlder() {
         if (loadingOlder || !hasOlder) return

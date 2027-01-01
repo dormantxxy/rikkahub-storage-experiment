@@ -80,6 +80,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.model.Assistant
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
@@ -108,7 +109,7 @@ import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
 @Composable
-fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, assistantId: Uuid? = null) {
+fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, messageId: Uuid? = null, assistantId: Uuid? = null) {
     val vm: ChatVM = koinViewModel(
         parameters = {
             parametersOf(id.toString(), assistantId?.toString())
@@ -178,18 +179,37 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, as
     }
 
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
-    // 会话已一次性全量加载，列表一次成型；只在切会话 id 时定位一次末尾（或深链节点）。
-    // 不把 messageNodes.size 放进 key：生成中追加新消息时不能把用户拽回底部。
-    LaunchedEffect(id, nodeId) {
+    // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
+    LaunchedEffect(id, nodeId, messageId) {
         vm.chatListInitialized = false
-        while (!vm.chatListInitialized && conversation.messageNodes.isEmpty()) {
-            kotlinx.coroutines.delay(16)
+        if (drawerState.isOpen) {
+            drawerState.close()
         }
-        if (conversation.messageNodes.isNotEmpty()) {
-            if (nodeId != null) {
-                val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
-                if (index >= 0) chatListState.scrollToItem(index)
+        softwareKeyboardController?.hide()
+        if (nodeId != null) {
+            val targetIndex = runCatching { vm.prepareJumpToNode(nodeId, messageId) }.getOrDefault(-1)
+            // 等 Compose 把补齐后的 messageNodes 反映到列表上
+            var attempts = 0
+            var scrollIndex = -1
+            while (attempts < 60) {
+                val idx = conversation.messageNodes.indexOfFirst { it.id == nodeId }
+                if (idx >= 0) { scrollIndex = idx; break }
+                attempts++
+                kotlinx.coroutines.delay(16)
+            }
+            if (scrollIndex >= 0) {
+                // fullNodesLoaded 后 windowStart=0 且没有顶部 LoadOlderKey 占位，下标即 LazyColumn item 下标
+                chatListState.scrollToItem(scrollIndex)
             } else {
+                val fallback = targetIndex.coerceAtLeast(0)
+                if (conversation.messageNodes.isNotEmpty()) chatListState.scrollToItem(fallback.coerceAtMost(conversation.messageNodes.lastIndex))
+            }
+            vm.chatListInitialized = true
+        } else {
+            withTimeoutOrNull(3000) {
+                while (conversation.messageNodes.isEmpty()) kotlinx.coroutines.delay(16)
+            }
+            if (conversation.messageNodes.isNotEmpty()) {
                 chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
             }
             vm.chatListInitialized = true

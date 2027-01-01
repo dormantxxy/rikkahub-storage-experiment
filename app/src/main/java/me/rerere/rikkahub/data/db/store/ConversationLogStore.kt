@@ -438,8 +438,13 @@ class ConversationLogStore(
             rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
                 .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
             rootDir.listFiles { f -> f.isDirectory }.orEmpty()
-                .any { dir -> dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
-                    .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } } }
+                .any { dir ->
+                    val legacyHit = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
+                        .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
+                    val mDir = java.io.File(dir, "m")
+                    legacyHit || mDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
+                        .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
+                }
         }.getOrElse {
             Log.w(TAG, "hasFileReference: scan failed", it)
             false
@@ -462,12 +467,15 @@ class ConversationLogStore(
             rootDir.listFiles { f -> f.isDirectory }?.forEach { dir ->
                 dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
                     ?.let { allFiles.addAll(it) }
+                java.io.File(dir, "m").listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
+                    ?.let { allFiles.addAll(it) }
             }
             allFiles.forEach { file ->
-                val convId = if (file.parentFile?.parentFile == rootDir) {
-                    file.parentFile!!.name
-                } else {
-                    file.name.removeSuffix(".jsonl")
+                val parentDir = file.parentFile
+                val convId = when {
+                    parentDir?.name == "m" && parentDir.parentFile != null -> parentDir.parentFile!!.name
+                    parentDir?.parentFile == rootDir -> parentDir.name
+                    else -> file.name.removeSuffix(".jsonl")
                 }
                 lockOf(convId).withLock {
                     val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@withLock

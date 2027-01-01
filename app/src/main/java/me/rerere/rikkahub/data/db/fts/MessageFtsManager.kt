@@ -243,7 +243,8 @@ class MessageFtsManager(private val database: AppDatabase) {
             JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
             WHERE message_fts.text MATCH ?
             $assistantFilter
-            ORDER BY ${sort.orderBy}
+            GROUP BY message_fts.node_id
+            ORDER BY ${sort.orderBy}, message_fts.rowid DESC
             LIMIT 50
             """.trimIndent(),
             arrayOf(matchQuery, *assistantIds.orEmpty().toTypedArray())

@@ -276,6 +276,28 @@ class ChatService(
 
     fun getWindowStart(conversationId: Uuid): Int = sessionManager.get(conversationId)?.windowStart ?: 0
 
+    /**
+     * 搜索/收藏跳转准备：确保会话初始化并补齐全量节点（优先命中 128MB 对象缓存，几乎不读盘），
+     * 若指定了 messageId 且不在当前选中分支上则切到该分支。返回目标节点在完整列表里的下标（找不到返回 -1）。
+     */
+    suspend fun prepareJumpToNode(conversationId: Uuid, nodeId: Uuid, messageId: Uuid? = null): Int {
+        withLoadedSession(conversationId, createIfMissing = false) { session -> session }
+        val session = sessionManager.get(conversationId) ?: return -1
+        if (!session.isInitialized) return -1
+        session.ensureFullNodes()
+        if (messageId != null) {
+            val current = session.state.value
+            val node = current.messageNodes.firstOrNull { it.id == nodeId }
+            val targetBranch = node?.messages?.indexOfFirst { it.id == messageId } ?: -1
+            if (node != null && targetBranch >= 0 && node.selectIndex != targetBranch) {
+                session.update { conv -> conv.selectBranch(nodeId, targetBranch) }
+                runCatching { session.flush() }
+                    .onFailure { Log.w(TAG, "prepareJumpToNode: persist branch select failed", it) }
+            }
+        }
+        return session.state.value.messageNodes.indexOfFirst { it.id == nodeId }
+    }
+
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
         sessionManager.getConversationFlow(conversationId)
 

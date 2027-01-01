@@ -52,6 +52,11 @@ internal class PendingRestore(
             }
         }
         try {
+            // 恢复正文前清空本地旧的会话正文目录（m/ 与旧分片目录），避免旧会话多出来的消息文件混进恢复后的数据
+            val convRoot = java.io.File(filesDir, "db/conversations")
+            if (paths.any { it.startsWith("files/db/conversations/") } && convRoot.isDirectory) {
+                convRoot.listFiles()?.forEach { it.deleteRecursively() }
+            }
             entries.forEach { entry ->
                 val target = targetFile(entry.path)
                 val original = File(pending, "originals/${entry.path}")

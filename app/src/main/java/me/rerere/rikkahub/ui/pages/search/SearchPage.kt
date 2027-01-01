@@ -69,6 +69,7 @@ import kotlin.uuid.Uuid
 fun SearchPage(vm: SearchVM = koinViewModel()) {
     val navController = LocalNavController.current
     val focusRequester = remember { FocusRequester() }
+    val softwareKeyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var showRebuildDialog by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
@@ -233,10 +234,14 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                                 SearchResultItem(
                                     result = result,
                                     onClick = {
+                                        // 跳转前先收起键盘与输入框焦点，避免键盘跟着盖到聊天页上
+                                        softwareKeyboardController?.hide()
                                         navigateToChatPage(
                                             navController,
                                             chatId = Uuid.parse(result.conversationId),
                                             nodeId = Uuid.parse(result.nodeId),
+                                            messageId = result.messageId.takeIf { it.isNotBlank() }
+                                                ?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                                         )
                                     }
                                 )

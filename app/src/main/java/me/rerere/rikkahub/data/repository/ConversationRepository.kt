@@ -70,6 +70,8 @@ class ConversationRepository(
     suspend fun hasFileReference(fileUrl: String): Boolean {
         // jsonl 的附件索引/逐行扫都用原始 url 做 key（提取逻辑 extractFileUrls 收集的就是原始 url）
         if (logStore.hasFileReference(fileUrl)) return true
+        // 新格式 <id>/m/ 目录里的正文也要查，避免误删还在引用的附件
+        if (messageFileStore.hasFileReference(fileUrl)) return true
         // 还没迁的旧会话仍只在 message_node 表里。不能只看 jsonl 就判“没引用”，
         // 否则待发附件的清理会把旧会话还在用的图片当垃圾删掉。
         // 旧表一旦清空就不必再查它（空表很快，但没必要反复跑 SQL）
@@ -131,6 +133,8 @@ class ConversationRepository(
         val tail = messageFileStore.loadTail(id, limit)
         return applyFavorites(id, tail.nodes) to tail.startIndex
     }
+
+
 
     /** 按序号范围补齐全量（service 层需要完整列表时调用） */
     suspend fun loadAllNodesFromFiles(conversationId: Uuid): List<MessageNode> {
@@ -415,7 +419,8 @@ class ConversationRepository(
     suspend fun getConversationById(uuid: Uuid): Conversation? {
         val entity = conversationDAO.getConversationById(uuid.toString())
         return if (entity != null) {
-            val nodes = loadAllMessageNodes(entity.id)
+            // 走新 m/ 目录（带对象缓存），不再只读旧 logStore；收藏标记也由 loadAllNodesFromFiles 统一对齐
+            val nodes = loadAllNodesFromFiles(uuid)
             conversationEntityToConversation(entity, nodes)
         } else {
             null
@@ -444,32 +449,23 @@ class ConversationRepository(
 
         var failed = 0
         conversationDAO.getAllIds().forEach { id ->
-            // 已经有了就不重复写，直接清旧行（上次已迁成功但没来得及删）
-            if (logStore.exists(id)) {
+            // 已经有 m/ 目录数据就不重复写，直接清旧表行（上次已迁成功但没来得及删）
+            if (messageFileStore.hasConversation(id)) {
                 runCatching { messageNodeDAO.deleteByConversation(id) }
                 return@forEach
             }
             try {
                 val nodes = loadMessageNodesFromDatabase(id)
                 if (nodes.isEmpty()) {
-                    // 读出来是空的：可能是本来就没节点，也可能是所有页都解码失败。
-                    // 只有能确认表里多少行与读到的节点数对得上才删
                     val remaining = messageNodeDAO.countOfConversation(id)
                     if (remaining == 0) messageNodeDAO.deleteByConversation(id)
                     return@forEach
                 }
-                // IfAbsent：读旧表的一秒里用户可能已打开会话并发了消息（文件已存在且更新），
-                // 绝不能把旧表快照盖上去。写失败（文件已存在）就跳过这个会话，旧行留给下次处理
-                val wrote = runCatching { logStore.writeSnapshotIfAbsent(id, nodes) }.getOrDefault(false)
-                if (!wrote) return@forEach
-                // 回读校验：重放出来的节点数对得上才删旧行
-                val written = logStore.load(id)
-                if (written != null && written.size == nodes.size) {
-                    messageNodeDAO.deleteByConversation(id)
-                } else {
-                    failed++
-                    Log.w(TAG, "migrateLegacyConversationNodes: verify failed for $id")
-                }
+                // 直接迁成新的 m/ 一消息一文件，不再写旧的 p0000.jsonl 分页格式；已存在的 m/ 不覆盖
+                val ok = messageFileStore.migrateWriteAllIfAbsent(id, nodes)
+                if (!ok) return@forEach
+                messageNodeDAO.deleteByConversation(id)
+                runCatching { logStore.delete(id) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -519,16 +515,18 @@ class ConversationRepository(
         database.withTransaction {
             conversationDAO.update(conversationToConversationEntity(conversation))
         }
-        if (!messageFileStore.syncWindow(id, startIndex, conversation.messageNodes, durable, fullRewrite)) {
+        var persisted = messageFileStore.syncWindow(id, startIndex, conversation.messageNodes, durable, fullRewrite)
+        if (!persisted) {
             // 结构变化退回整份重写；仅在 fullRewrite（内存持有全量节点）时才允许：
             // 窗口态的 messageNodes 只是切片，writeAll 会把切片当全量覆盖磁盘造成丢数据
             if (fullRewrite) {
-                messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
+                persisted = messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
             } else {
                 Log.w(TAG, "updateConversationWindow: structure changed in window mode, skip until full flush")
             }
         }
-        if (durable) {
+        // 只有正文真正落盘成功才更新搜索索引；写失败却更新索引会导致搜到正文里不存在的内容
+        if (durable && persisted) {
             if (fullRewrite) {
                 withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
             } else {
@@ -548,6 +546,7 @@ class ConversationRepository(
         withIndexRecovery(Unit) { messageFtsManager.deleteConversation(conversationId) }
         runCatching { logStore.delete(conversationId) }
             .onFailure { Log.w(TAG, "deleteConversation: remove jsonl failed for $conversationId", it) }
+        messageFileStore.deleteConversation(conversationId)
         database.withTransaction {
             // 收藏表和会话没有外键，要单独删
             favoriteDAO.deleteNodeFavoritesOfConversation(conversationId)
@@ -617,7 +616,10 @@ class ConversationRepository(
                 // 正文现在在 jsonl 里，不在事务里读；索引重建本来就是可重建的派生数据，
                 // 读到旧一点的内容最多就是下次保存时再修正一行
                 val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-                val nodes = loadAllMessageNodes(entity.id)
+                val convId = Uuid.parse(entity.id)
+                val nodes = if (messageFileStore.hasConversation(id)) {
+                    messageFileStore.loadAllUncached(id)
+                } else loadAllNodesFromFiles(convId)
                 messageFtsManager.indexConversation(conversationEntityToConversation(entity, nodes))
                 onProgress(index + 1, total)
             }
@@ -761,17 +763,21 @@ class ConversationRepository(
             .onFailure { Log.w(TAG, "migrateLegacyLog: failed for $conversationId", it) }
             .getOrDefault(false)
 
-    /** 全量加载（索引/搜索/统计等非 UI 路径） */
+    /** 全量加载：优先新 m/ 目录；为空时兼容尚未迁到 m/ 的旧分片日志或旧表，并顺手迁入 m/ */
     private suspend fun loadAllMessageNodes(conversationId: String): List<MessageNode> {
-        val fromLog = runCatching { logStore.load(conversationId) }
-            .onFailure { Log.w(TAG, "loadMessageNodes: jsonl load failed for $conversationId", it) }
-            .getOrNull()
-        if (fromLog != null) return applyFavorites(conversationId, fromLog)
-
+        if (messageFileStore.hasConversation(conversationId)) {
+            return messageFileStore.loadAll(conversationId)
+        }
+        val fromLegacyLog = runCatching { logStore.load(conversationId) }.getOrNull()
+        if (!fromLegacyLog.isNullOrEmpty()) {
+            runCatching { messageFileStore.migrateWriteAllIfAbsent(conversationId, fromLegacyLog) }
+                .onFailure { Log.w(TAG, "loadAllMessageNodes: migrate legacy log to m/ failed", it) }
+            return fromLegacyLog
+        }
         val legacy = loadMessageNodesFromDatabase(conversationId)
         if (legacy.isNotEmpty()) {
-            runCatching { logStore.writeSnapshotIfAbsent(conversationId, legacy) }
-                .onFailure { Log.w(TAG, "loadMessageNodes: migrate to jsonl failed for $conversationId", it) }
+            runCatching { messageFileStore.migrateWriteAllIfAbsent(conversationId, legacy) }
+                .onFailure { Log.w(TAG, "loadAllMessageNodes: migrate table nodes to m/ failed", it) }
         }
         return legacy
     }

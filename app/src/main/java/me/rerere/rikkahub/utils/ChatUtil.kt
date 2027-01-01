@@ -16,6 +16,7 @@ fun navigateToChatPage(
     initText: String? = null,
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,
+    messageId: Uuid? = null,
     assistantId: Uuid? = null,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
@@ -25,6 +26,7 @@ fun navigateToChatPage(
             text = initText,
             files = initFiles.map { it.toString() },
             nodeId = nodeId?.toString(),
+            messageId = messageId?.toString(),
             assistantId = assistantId?.toString(),
         )
     )

@@ -60,12 +60,14 @@ class BackupManager(
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
                     // 会话正文在每个会话一个的 jsonl 里，不进数据库快照，要单独打包。
                     // 归档里的路径用 files/ 前缀，PendingRestore 会把它装回 filesDir 下的同一位置
+                    // 一消息一文件在 <id>/m/ 子目录里；直接递归打包 conversations 下所有正文文件（含未迁移旧分片）
                     val conversationsDir = ConversationLogStore.defaultDir(context.filesDir)
-                    conversationsDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-                        .orEmpty()
+                    conversationsDir.walkTopDown()
+                        .filter { f -> f.isFile && f.name.endsWith(".jsonl") }
                         .forEach { file ->
                             currentCoroutineContext().ensureActive()
-                            addFile(zip, file, "$CONVERSATIONS_PREFIX${file.name}")
+                            val relative = file.relativeTo(conversationsDir).invariantSeparatorsPath
+                            addFile(zip, file, "$CONVERSATIONS_PREFIX$relative")
                         }
                 }
                 if (includeFiles) {
@@ -122,9 +124,9 @@ class BackupManager(
                                 entry.name == DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
                                 entry.name.startsWith(CONVERSATIONS_PREFIX) -> {
                                     if (includeDatabase) {
-                                        val name = entry.name.removePrefix(CONVERSATIONS_PREFIX)
-                                        require(name.isNotBlank() && '/' !in name) { "Invalid backup conversation entry: ${entry.name}" }
-                                        File(File(payload, CONVERSATIONS_PREFIX.trimEnd('/')), name)
+                                        val relative = entry.name.removePrefix(CONVERSATIONS_PREFIX)
+                                        // 允许 <id>/m/xxx.jsonl 子目录，但必须在目标目录内、禁止 .. 逃逸
+                                        PendingRestore.resolveInside(File(payload, CONVERSATIONS_PREFIX.trimEnd('/')), relative)
                                     } else {
                                         null
                                     }

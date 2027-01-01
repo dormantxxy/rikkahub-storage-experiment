@@ -401,6 +401,7 @@ class RouteActivity : ComponentActivity() {
                                     text = key.text,
                                     files = key.files.map { it.toUri() },
                                     nodeId = key.nodeId?.let { Uuid.parse(it) },
+                                    messageId = key.messageId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                                     assistantId = key.assistantId?.let { Uuid.parse(it) },
                                 )
                             }
@@ -730,6 +731,8 @@ sealed interface Screen : NavKey {
         val text: String? = null,
         val files: List<String> = emptyList(),
         val nodeId: String? = null,
+        // 搜索跳转时要展示的具体分支消息 id（用于切到命中分支）
+        val messageId: String? = null,
         // 会话还不存在时用哪个助手新建；为空则用当前助手，会话已存在时忽略
         val assistantId: String? = null,
     ) : Screen

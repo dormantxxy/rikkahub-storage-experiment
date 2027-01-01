@@ -180,7 +180,8 @@ class ChatToolFactory(
         val raw = runCatching {
             val key = when (toolName) {
                 "run_shell", "run_cli" -> "cwd"
-                "manage_files", "search_code", "list_file_tree",
+                "manage_files", "search_code", "list_file_tree" -> "path"
+                // apk_* 都用 path 指向被操作的 APK，落盘目录取该 APK 所在的 .tool_outputs/
                 "apk_open", "apk_inspect", "apk_smali", "apk_build" -> "path"
                 else -> return defaultDir
             }

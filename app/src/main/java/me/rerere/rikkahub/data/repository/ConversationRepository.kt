@@ -69,9 +69,8 @@ class ConversationRepository(
 
     suspend fun hasFileReference(fileUrl: String): Boolean {
         // jsonl 的附件索引/逐行扫都用原始 url 做 key（提取逻辑 extractFileUrls 收集的就是原始 url）
+        // ConversationLogStore.hasFileReference 已同时扫描顶层、分页目录和 <id>/m/ 子目录
         if (logStore.hasFileReference(fileUrl)) return true
-        // 新格式 <id>/m/ 目录里的正文也要查，避免误删还在引用的附件
-        if (messageFileStore.hasFileReference(fileUrl)) return true
         // 还没迁的旧会话仍只在 message_node 表里。不能只看 jsonl 就判“没引用”，
         // 否则待发附件的清理会把旧会话还在用的图片当垃圾删掉。
         // 旧表一旦清空就不必再查它（空表很快，但没必要反复跑 SQL）
@@ -135,6 +134,10 @@ class ConversationRepository(
     }
 
 
+
+    /** 对话地图全量加载：优先命中 128MB 对象缓存，并对齐收藏标记 */
+    suspend fun loadPreviewAll(conversationId: Uuid): List<MessageNode> =
+        loadAllNodesFromFiles(conversationId)
 
     /** 按序号范围补齐全量（service 层需要完整列表时调用） */
     suspend fun loadAllNodesFromFiles(conversationId: Uuid): List<MessageNode> {
@@ -457,15 +460,11 @@ class ConversationRepository(
             try {
                 val nodes = loadMessageNodesFromDatabase(id)
                 if (nodes.isEmpty()) {
-                    val remaining = messageNodeDAO.countOfConversation(id)
-                    if (remaining == 0) messageNodeDAO.deleteByConversation(id)
+                    if (messageNodeDAO.countOfConversation(id) == 0) messageNodeDAO.deleteByConversation(id)
                     return@forEach
                 }
-                // 直接迁成新的 m/ 一消息一文件，不再写旧的 p0000.jsonl 分页格式；已存在的 m/ 不覆盖
-                val ok = messageFileStore.migrateWriteAllIfAbsent(id, nodes)
-                if (!ok) return@forEach
+                if (!messageFileStore.migrateWriteAllIfAbsent(id, nodes)) return@forEach
                 messageNodeDAO.deleteByConversation(id)
-                runCatching { logStore.delete(id) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

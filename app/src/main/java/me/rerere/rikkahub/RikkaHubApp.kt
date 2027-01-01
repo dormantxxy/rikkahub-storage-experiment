@@ -79,7 +79,8 @@ class RikkaHubApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) clearMessageCache()
+        // 只在切到后台且内存偏紧或更低时释放缓存，避免聊天页内普通 UI 状态调整把热点缓存清掉
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND || level == ComponentCallbacks2.TRIM_MEMORY_MODERATE) clearMessageCache()
     }
 
     override fun onCreate() {

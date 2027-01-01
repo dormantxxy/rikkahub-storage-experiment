@@ -276,6 +276,10 @@ class ChatService(
 
     fun getWindowStart(conversationId: Uuid): Int = sessionManager.get(conversationId)?.windowStart ?: 0
 
+    /** 对话地图独立全量读取（走 128MB 缓存与收藏对齐），不改写当前正文会话窗口和滚动位置 */
+    suspend fun loadPreviewAllNodes(conversationId: Uuid): List<MessageNode> =
+        conversationRepo.loadPreviewAll(conversationId)
+
     /**
      * 搜索/收藏跳转准备：确保会话初始化并补齐全量节点（优先命中 128MB 对象缓存，几乎不读盘），
      * 若指定了 messageId 且不在当前选中分支上则切到该分支。返回目标节点在完整列表里的下标（找不到返回 -1）。

@@ -244,7 +244,7 @@ class MessageFtsManager(private val database: AppDatabase) {
             WHERE message_fts.text MATCH ?
             $assistantFilter
             GROUP BY message_fts.node_id
-            ORDER BY ${sort.orderBy}, message_fts.rowid DESC
+            ORDER BY ${sort.orderBy}
             LIMIT 50
             """.trimIndent(),
             arrayOf(matchQuery, *assistantIds.orEmpty().toTypedArray())

@@ -80,6 +80,8 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.model.Assistant
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -178,7 +180,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
         vm.applyIncomingContent(files, text?.base64Decode())
     }
 
-    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
+    // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
+    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
     // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
     LaunchedEffect(id, nodeId, messageId) {
         vm.chatListInitialized = false
@@ -188,48 +191,35 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
         softwareKeyboardController?.hide()
         if (nodeId != null) {
             val targetIndex = runCatching { vm.prepareJumpToNode(nodeId, messageId) }.getOrDefault(-1)
-            // 等 Compose 把补齐后的 messageNodes 反映到列表上
             var attempts = 0
             var scrollIndex = -1
-            while (attempts < 60) {
-                val idx = conversation.messageNodes.indexOfFirst { it.id == nodeId }
+            while (attempts < 120) {
+                val idx = vm.conversation.value.messageNodes.indexOfFirst { it.id == nodeId }
                 if (idx >= 0) { scrollIndex = idx; break }
                 attempts++
                 kotlinx.coroutines.delay(16)
             }
-            if (scrollIndex >= 0) {
-                // fullNodesLoaded 后 windowStart=0 且没有顶部 LoadOlderKey 占位，下标即 LazyColumn item 下标
-                chatListState.scrollToItem(scrollIndex)
-            } else {
-                val fallback = targetIndex.coerceAtLeast(0)
-                if (conversation.messageNodes.isNotEmpty()) chatListState.scrollToItem(fallback.coerceAtMost(conversation.messageNodes.lastIndex))
-            }
+            val list = vm.conversation.value.messageNodes
+            val target = if (scrollIndex >= 0) scrollIndex else targetIndex
+            if (list.isNotEmpty()) chatListState.scrollToItem(target.coerceIn(0, list.lastIndex))
             vm.chatListInitialized = true
         } else {
             withTimeoutOrNull(3000) {
-                while (conversation.messageNodes.isEmpty()) kotlinx.coroutines.delay(16)
+                while (vm.conversation.value.messageNodes.isEmpty()) kotlinx.coroutines.delay(16)
             }
-            if (conversation.messageNodes.isNotEmpty()) {
-                chatListState.requestScrollToItem(conversation.messageNodes.lastIndex + 10)
+            if (vm.conversation.value.messageNodes.isNotEmpty()) {
+                // 同步挂起滚动到底，并再等一帧用最新列表大小复核，确保切会话和冷启动都稳稳停在末尾
+                chatListState.scrollToItem(vm.conversation.value.messageNodes.lastIndex)
+                androidx.compose.runtime.withFrameNanos { }
+                val last = vm.conversation.value.messageNodes.lastIndex
+                if (last >= 0) chatListState.scrollToItem(last)
             }
             vm.chatListInitialized = true
         }
     }
 
     // 上滑前插 10 条会改变后续项 index；记住当前首个可见消息的 id，
-    // 前插完成后按 id 找新 index 回滚，用户看到的内容不跳。
-    val topAnchor = remember(id) { mutableStateOf<Pair<Uuid, Int>?>(null) }
-    LaunchedEffect(chatListState.isScrollInProgress) {
-        if (!chatListState.isScrollInProgress && vm.chatListInitialized) {
-            val first = chatListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Uuid }
-            if (first != null) topAnchor.value = (first.key as Uuid) to first.offset
-        }
-    }
-    LaunchedEffect(conversation.messageNodes.firstOrNull()?.id) {
-        val (anchor, offset) = topAnchor.value ?: return@LaunchedEffect
-        val index = conversation.messageNodes.indexOfFirst { it.id == anchor }
-        if (index >= 0) chatListState.scrollToItem(index, scrollOffset = offset)
-    }
+    // 前插更早消息时，LazyColumn 凭稳定 key（node.id）原生保持首个可见项位置不跳动。
 
     when {
         // IM 模式下聊天页是从 Home 推进来的二级页面，不带抽屉；宽屏时它在首页右侧，不需要返回按钮
@@ -564,10 +554,16 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onJumpToMessage = { index ->
-                    previewMode = false
+                onLoadPreviewAll = { vm.loadPreviewAllNodes() },
+                onJumpToNode = { targetNodeId ->
                     scope.launch {
-                        chatListState.requestScrollToItem(index)
+                        vm.jumpFromPreviewToNode(targetNodeId)
+                        previewMode = false
+                        val index = withTimeoutOrNull(2000) {
+                            snapshotFlow { vm.conversation.value.messageNodes.indexOfFirst { n -> n.id == targetNodeId } }
+                                .first { it >= 0 }
+                        } ?: -1
+                        if (index >= 0) chatListState.scrollToItem(index)
                     }
                 },
                 onToolApproval = { toolCallId, approved, reason ->

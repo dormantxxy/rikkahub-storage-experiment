@@ -437,14 +437,10 @@ class ConversationLogStore(
         val hit = runCatching {
             rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
                 .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
+            // dir/m 里的文件深度为 2 层（<id>/m/xxx.jsonl），dir.walkTopDown 一次性覆盖 <id>/ 下全部 jsonl
             rootDir.listFiles { f -> f.isDirectory }.orEmpty()
-                .any { dir ->
-                    val legacyHit = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
-                        .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
-                    val mDir = java.io.File(dir, "m")
-                    legacyHit || mDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.orEmpty()
-                        .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } }
-                }
+                .any { dir -> dir.walkTopDown().filter { it.isFile && it.name.endsWith(".jsonl") }
+                    .any { file -> file.useLines { seq -> seq.any { it.contains(rawUrl) } } } }
         }.getOrElse {
             Log.w(TAG, "hasFileReference: scan failed", it)
             false

@@ -142,19 +142,20 @@ internal fun ChatListPreview(
     listState: LazyListState,
     settings: Settings,
     hazeState: HazeState,
-    onJumpToMessage: (Int) -> Unit,
+    onLoadAll: suspend () -> List<MessageNode>,
+    onJumpToNode: (Uuid) -> Unit,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val query = searchQuery.trim()
 
-    // 长对话里逐条做正则清洗很慢，放到后台算；没算完时为 null。
-    // 生成中节点每个 chunk 都在变，用 conflate 扔掉积压的中间值，再用 collectLatest：
-    // 新值来了就取消上一轮还没算完的 toPreviewRounds，不会排一堆旧计算在后面
-    val nodes by rememberUpdatedState(conversation.messageNodes)
-    val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null) {
-        snapshotFlow { nodes }
-            .conflate()
-            .collectLatest { value = withContext(Dispatchers.Default) { it.toPreviewRounds() } }
+    // 对话地图是纯全量的轮次卡片表：独立从缓存池加载全量（不动正文聊天窗口的位置和窗口大小）。
+    val previewNodes by produceState<List<MessageNode>?>(initialValue = null, conversation.id) {
+        value = onLoadAll()
+    }
+    val nodes: List<MessageNode> = previewNodes ?: conversation.messageNodes
+    val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null, nodes) {
+        val cur = nodes
+        value = withContext(Dispatchers.Default) { cur.toPreviewRounds() }
     }
     val rounds = loadedRounds.orEmpty()
     val filtered = remember(rounds, query) {
@@ -169,12 +170,14 @@ internal fun ChatListPreview(
     }
 
     // 打开时的阅读位置；概览期间聊天列表不动，记一次就够
-    val currentIndex = remember { chatListState.firstVisibleItemIndex }
-    // 当前阅读位置落在哪一轮。
-    // 按节点 id 而不是下标匹配：删节点、切分支、日志重放之后节点在列表里的位置会变，
-    // 存下来的下标会指到别的消息上去。先建一份 id -> 下标的索引，整轮只算一次。
-    val currentRound = remember(rounds, currentIndex, nodes) {
-        val nodeId = nodes.getOrNull(currentIndex)?.id ?: return@remember -1
+    // 当前阅读位置落在哪一轮：从正文窗口可见首项的 nodeId 在全量列表里定位（正文窗口可能只加载尾 10 条，下标不同步）
+    val anchorNodeId = remember(conversation.id) {
+        val firstIdx = chatListState.firstVisibleItemIndex
+        conversation.messageNodes.getOrNull(firstIdx)?.id
+            ?: conversation.messageNodes.lastOrNull()?.id
+    }
+    val currentRound = remember(rounds, anchorNodeId, nodes) {
+        val nodeId = anchorNodeId ?: return@remember -1
         if (rounds.isEmpty()) return@remember -1
         val posOf = HashMap<Uuid, Int>(nodes.size)
         nodes.forEachIndexed { i, n -> posOf[n.id] = i }
@@ -240,10 +243,7 @@ internal fun ChatListPreview(
             items(items = filtered, key = { it.id }) { round ->
                 // 点击跳转：按节点 id 重新定位下标（重放、删节点后位置会变，不能存旧下标）。
                 // 节点已经不在了就什么也不做，不能传 -1 下去
-                val jumpTo = {
-                    val index = nodes.indexOfFirst { it.id == round.id }
-                    if (index >= 0) onJumpToMessage(index)
-                }
+                val jumpTo = { onJumpToNode(round.id) }
                 if (round.checkpoint) {
                     PreviewCheckpointCard(
                         round = round,
@@ -639,11 +639,10 @@ private fun cleanPreviewText(raw: String): String = raw
  * 而原始文本已经在手上（toText() 只是拼字符串，不做正则）。
  */
 private object PreviewTextCache {
-    private const val MAX_ENTRIES = 512
+    private const val MAX_ENTRIES = 4096
 
-    // 在 Dispatchers.Default 的协程里被调用，可能和上一次还没取消完的计算并发，
-    // 加锁比用 ConcurrentHashMap 简单，而且这里本来就只有一点点工作量
-    private val cache = HashMap<String, String>()
+    // LinkedHashMap accessOrder 开启：满了淘汰最久未用的 1/4，不再每次满了把整个缓存清空造成长对话重算抖动
+    private val cache = object : LinkedHashMap<String, String>(1024, 0.75f, true) {}
 
     @Synchronized
     fun get(message: UIMessage): String {
@@ -651,7 +650,10 @@ private object PreviewTextCache {
         val key = message.id.toString() + '\u0000' + raw
         cache[key]?.let { return it }
         val text = cleanPreviewText(raw)
-        if (cache.size >= MAX_ENTRIES) cache.clear()
+        if (cache.size >= MAX_ENTRIES) {
+            val it = cache.entries.iterator()
+            repeat(MAX_ENTRIES / 4) { if (it.hasNext()) { it.next(); it.remove() } }
+        }
         cache[key] = text
         return text
     }

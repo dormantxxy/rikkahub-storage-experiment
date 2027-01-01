@@ -33,6 +33,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -102,13 +103,14 @@ fun ChatList(
     onClickSuggestion: (String) -> Unit = {},
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
-    onJumpToMessage: (Int) -> Unit = {},
+    onJumpToNode: (Uuid) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onLoadOlder: () -> Unit = {},
     hasOlder: Boolean = false,
+    onLoadPreviewAll: suspend () -> List<MessageNode> = { conversation.messageNodes },
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     val scope = rememberCoroutineScope()
@@ -194,7 +196,8 @@ fun ChatList(
                     listState = previewListState,
                     settings = settings,
                     hazeState = hazeState,
-                    onJumpToMessage = onJumpToMessage,
+                    onLoadAll = onLoadPreviewAll,
+                    onJumpToNode = onJumpToNode,
                 )
             }
         }
@@ -321,16 +324,28 @@ private fun ChatListNormal(
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
 
+    // 预取「更早 10 条」：滑到离顶部还剩 5 条缓冲（firstVisibleItemIndex <= 5）时后台先读，滑到顶已无感接上。
+    // 同时顶部的加载小横条只在实际加载中显示在列表上方，不占 LazyColumn item 位置。
+    val currentHasOlder by rememberUpdatedState(hasOlder)
+    val currentOnLoadOlder by rememberUpdatedState(onLoadOlder)
+    LaunchedEffect(state) {
+        snapshotFlow { state.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { first ->
+                if (currentHasOlder && first <= 5) currentOnLoadOlder()
+            }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        // 停在底部时跟随输出；有置顶的用户消息时回复在它下面展开，不跟随
+        // 停在底部时跟随输出（只在生成进行中跟随，防止初始定位阶段被这个 effect 往回拉）
         LaunchedEffect(state) {
             snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
                 if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null) {
                     if (visibleItemsInfo.isAtBottom()) {
-                        state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
+                        state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex)
                     }
                 }
             }
@@ -363,15 +378,8 @@ private fun ChatListNormal(
                     .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
                     .hazeSource(state = hazeState),
             ) {
-            // 顶部加载更早的 10 条：滑到第一个节点附近时自动触发
-            if (hasOlder) {
-                item("LoadOlderKey") {
-                    LaunchedEffect(state.firstVisibleItemIndex) {
-                        if (state.firstVisibleItemIndex <= 1) onLoadOlder()
-                    }
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(0.4f))
-                }
-            }
+            // 预取加载更早消息移到 LazyColumn 外部监听（见 ChatListNormal 外层 LaunchedEffect），
+            // 这里不放占位 item，保证 LazyColumn 下标与 conversation.messageNodes 下标 1:1 对齐。
 
             itemsIndexed(
                 items = conversation.messageNodes,

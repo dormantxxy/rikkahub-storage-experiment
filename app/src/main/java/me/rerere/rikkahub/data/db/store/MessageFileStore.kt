@@ -62,29 +62,17 @@ class MessageFileStore(
         if (cachedBytesTotal < 0) cachedBytesTotal = 0
     }
 
-    /** 写盘成功后调用：把窗口变更同步进已缓存会话；对齐不上就直接失效该会话缓存，绝不硬拼错数据 */
-    private fun updateCacheWindowLocked(conversationId: String, startIndex: Int, nodes: List<MessageNode>) {
+    /** 写盘成功后按节点 id 在缓存列表中更新对应项；有对不上的 id 直接失效整条缓存，最稳妥 */
+    private fun updateCacheWindowLocked(conversationId: String, nodes: List<MessageNode>) {
         val entry = fullCache[conversationId] ?: return
-        if (startIndex < 0 || startIndex + nodes.size > entry.nodes.size) {
+        val pos = entry.nodes.withIndex().associate { (i, n) -> n.id to i }
+        if (!nodes.all { pos.containsKey(it.id) }) {
             removeCacheLocked(conversationId)
             return
         }
         val updated = entry.nodes.toMutableList()
-        for (offset in nodes.indices) {
-            val idx = startIndex + offset
-            if (entry.nodes[idx].id != nodes[offset].id) {
-                removeCacheLocked(conversationId)
-                return
-            }
-            updated[idx] = nodes[offset]
-        }
-        val est = entry.estimatedBytes
-        // 节点内容有更新时估算可能有小幅变化；估算偏移较大就失效重读，最稳
-        if (est > CACHE_MAX_SINGLE_BYTES) removeCacheLocked(conversationId)
-        else fullCache[conversationId] = entry.copy(nodes = updated, lastAccess = System.nanoTime())
-        cachedBytesTotal += est - entry.estimatedBytes
-        fullCache[conversationId] = entry.copy(nodes = updated, estimatedBytes = est, lastAccess = System.nanoTime())
-        trimCacheLocked()
+        nodes.forEach { updated[pos.getValue(it.id)] = it }
+        fullCache[conversationId] = entry.copy(nodes = updated, lastAccess = System.nanoTime())
     }
 
     private fun putCache(conversationId: String, nodes: List<MessageNode>, filesRef: List<File>, fileBytesTotal: Long) {
@@ -114,8 +102,7 @@ class MessageFileStore(
         }
     }
 
-    /** 统计/诊断用：当前缓存条目数和估算字节 */
-    fun cacheStats(): Pair<Int, Long> = synchronized(cacheLock) { fullCache.size to cachedBytesTotal }
+
 
     private fun dirOf(conversationId: String): File = File(File(rootDir, conversationId), "m")
 
@@ -304,10 +291,7 @@ class MessageFileStore(
                     }
             }
             if (indexDirty) invalidateIndex(conversationId)
-            // 只有全部写盘成功走到这里才同步缓存；写盘过程中抛异常不会走到这，缓存保持旧的一致状态
-            synchronized(cacheLock) {
-                updateCacheWindowLocked(conversationId, startIndex, nodes)
-            }
+            synchronized(cacheLock) { updateCacheWindowLocked(conversationId, nodes) }
             true
         }
     }
@@ -331,42 +315,19 @@ class MessageFileStore(
                         if (durable) runCatching { f.fd.sync() }
                     }
                 }
-                val old = dirOf(conversationId)
-                val parent = old.parentFile
-                if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                    Log.e(TAG, "writeAll: cannot create $parent")
-                    runCatching { tmp.deleteRecursively() }
+                // 与 ConversationLogStore.writePagedSnapshotLocked 完全相同的「先挪旧目录 -> 再改名 -> 失败回滚」
+                dir.parentFile?.mkdirs()
+                val old = File(rootDir, "$conversationId.m.old")
+                if (old.exists()) old.deleteRecursively()
+                if (dir.exists() && !dir.renameTo(old)) { tmp.deleteRecursively(); return@withLock false }
+                if (!tmp.renameTo(dir)) {
+                    if (old.exists()) old.renameTo(dir)
                     return@withLock false
                 }
-                // 先把旧目录移到备份名再替换，rename 失败还能还原，绝不留空目录造成正文丢光
-                val oldBak = File(rootDir, "$conversationId.messages.old")
-                if (oldBak.exists()) runCatching { oldBak.deleteRecursively() }
-                val backedUp = old.exists() && old.renameTo(oldBak)
-                if (old.exists() && !backedUp) {
-                    runCatching { tmp.deleteRecursively() }
-                    Log.e(TAG, "writeAll: cannot backup old dir $old")
-                    return@withLock false
-                }
-                if (!tmp.renameTo(old)) {
-                    if (!old.exists() && !old.mkdirs()) {
-                        Log.e(TAG, "writeAll: cannot create $old")
-                        if (backedUp) runCatching { oldBak.renameTo(old) }
-                        return@withLock false
-                    }
-                    var moved = true
-                    for (f in tmp.listFiles().orEmpty()) {
-                        if (!f.renameTo(File(old, f.name))) { Log.e(TAG, "writeAll: move failed: $f"); moved = false }
-                    }
-                    runCatching { tmp.deleteRecursively() }
-                    if (!moved) {
-                        runCatching { old.deleteRecursively() }
-                        if (backedUp) runCatching { oldBak.renameTo(old) }
-                        return@withLock false
-                    }
-                }
-                if (backedUp) runCatching { oldBak.deleteRecursively() }
+                if (old.exists()) runCatching { old.deleteRecursively() }
                 invalidateIndex(conversationId)
-                putCache(conversationId, nodes, filesOf(conversationId), nodes.sumOf { nodeByteSize(it) })
+                val savedFiles = filesOf(conversationId)
+                putCache(conversationId, nodes, savedFiles, savedFiles.sumOf { it.length() })
                 true
             }
         }
@@ -388,56 +349,11 @@ class MessageFileStore(
         }
     }
 
-    /** 在 m/ 文件里字节级查找附件 URL（供附件引用清理兜底，防误删新格式引用的文件） */
-    suspend fun hasFileReference(rawUrl: String): Boolean = withContext(Dispatchers.IO) {
-        val needle = rawUrl.toByteArray(Charsets.UTF_8)
-        if (needle.isEmpty()) return@withContext false
-        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: emptyArray()
-        for (dir in dirs) {
-            val files = File(dir, "m").listFiles { f -> f.isFile && f.name.endsWith(".jsonl") } ?: continue
-            for (f in files) {
-                val bytes = runCatching { f.readBytes() }.getOrNull() ?: continue
-                if (containsBytes(bytes, needle)) return@withContext true
-            }
-        }
-        false
-    }
-
-    private fun nodeByteSize(node: MessageNode): Long {
-        val textLen = node.messages.sumOf { m ->
-            m.parts.sumOf { p -> if (p is me.rerere.ai.ui.UIMessagePart.Text) p.text.length.toLong() else 256L } + 512L
-        }
-        return (textLen * 2 + 256).coerceAtLeast(512)
-    }
-
-    private fun containsBytes(source: ByteArray, target: ByteArray): Boolean {
-        val n = source.size
-        val m = target.size
-        outer@ for (i in 0..(n - m)) {
-            for (j in 0 until m) if (source[i + j] != target[j]) continue@outer
-            return true
-        }
-        return false
-    }
-
     /** 新格式 m/ 目录下所有会话的节点文件总数（统计页用，不解析内容） */
     suspend fun countNodes(): Int = withContext(Dispatchers.IO) {
         rootDir.listFiles { f -> f.isDirectory }?.sumOf { dir ->
             File(dir, "m").listFiles { f -> f.isFile && f.name.matches(Regex("m\\d{6}_[0-9a-f-]+\\.jsonl")) }?.size ?: 0
         } ?: 0
-    }
-
-    /** 打包备份用：列出 rootDir 下所有属于正文存储的文件（m/ 文件 + 未迁移旧 jsonl），返回相对 rootDir 的路径 */
-    fun listStorageFiles(): List<Pair<File, String>> {
-        val out = ArrayList<Pair<File, String>>()
-        rootDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.forEach { out.add(it to it.name) }
-        rootDir.listFiles { f -> f.isDirectory }?.forEach { convDir ->
-            val mDir = File(convDir, "m")
-            mDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.forEach { file ->
-                out.add(file to "${convDir.name}/m/${file.name}")
-            }
-        }
-        return out
     }
 
     private fun readOne(file: File): MessageNode? {

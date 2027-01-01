@@ -140,10 +140,16 @@ internal fun ChatScrollAnchorState.rememberLastNodeMinHeight(
 
     LaunchedEffect(nodes) { onMessagesChanged(nodes) }
 
-    // 用户自己滚动（拖动、跳转按钮、音量键）后就不再把锚点按回顶部
+    // 用户自己上滑离开锚点后立即解除钉住（监听实际位置变化，不用 isScrollInProgress——音量键/惯性停下都不触发它）
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling && !selfScrolling) pinned = false
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }.collect { (idx, off) ->
+            if (!selfScrolling && !scrollPending && nodeId != null) {
+                val anchorOffset = (anchorMessageHeight - currentPeekPx).coerceAtLeast(0)
+                val anchorIdx = currentNodes.indexOfFirst { it.id == nodeId }
+                if (anchorIdx >= 0 && (idx < anchorIdx || (idx == anchorIdx && off < anchorOffset - 24))) {
+                    pinned = false
+                }
+            }
         }
     }
 

@@ -83,6 +83,7 @@ fun ChatList(
     conversation: Conversation,
     state: LazyListState,
     previewListState: LazyListState,
+    readyToShow: Boolean = true,
     selectionState: ChatSelectionState,
     scrollAnchor: ChatScrollAnchorState,
     loading: Boolean,
@@ -125,6 +126,7 @@ fun ChatList(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer { alpha = if (readyToShow || previewProgress.value > 0.05f) 1f else 0f }
             .clipToBounds()
             .previewSwipeGesture(
                 progress = previewProgress,

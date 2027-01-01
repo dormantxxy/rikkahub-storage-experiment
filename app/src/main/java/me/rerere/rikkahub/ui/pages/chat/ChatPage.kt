@@ -181,9 +181,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     }
 
     // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
-    val chatListState = rememberLazyListState()
+    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
     val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
-    // 与原版一致：数据加载后在每次会话（id）只定位一次（有 nodeId 跳到目标并留出顶栏间距，否则落底）
+    // 首次定位完成前先隐藏列表内容（同会话转后台再回来不隐藏），杜绝先渲染顶部第一条再跳到底部的闪跳
+    var initialScrollReady by remember(id) { mutableStateOf(vm.chatListInitialized) }
     LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty()) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
@@ -191,9 +192,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                 val target = if (index >= 0) index else conversation.messageNodes.indexOfFirst { it.id == nodeId }
                 if (target >= 0) chatListState.scrollToItem(target, scrollOffset = jumpTopOffsetPx)
             } else {
-                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                // 同步当帧滚到末尾（lastIndex 即最后一条节点，其下空位由列表底部 padding 提供），不等二次 measure
+                chatListState.scrollToItem(conversation.messageNodes.lastIndex)
             }
             vm.chatListInitialized = true
+            androidx.compose.runtime.withFrameNanos { }
+            initialScrollReady = true
         }
     }
     // 兜底：即使跳回同一 nodeId 参数未变，只要页面重新回到 RESUMED 且抽屉开着就收掉
@@ -489,6 +493,7 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
+                readyToShow = initialScrollReady,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,

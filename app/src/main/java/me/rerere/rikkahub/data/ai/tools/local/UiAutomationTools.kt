@@ -250,14 +250,14 @@ internal fun buildUiDumpTool(context: Context, executor: ShellExecutor): Tool {
             }
 
             val slim = compactUiDump(r.output)
-            val file = File(ToolSnapshot.dir(context), "ui_dump_${System.currentTimeMillis()}.txt")
-            ToolSnapshot.save(file, slim)
-            lastSnapshot.set(file)
-
-            // 紧凑列表通常 2-3KB，直接返回全文，省去多一轮；超大才给摘要
+            // 紧凑列表直接内联返回时零落盘；只有超长需要分段续读时才写快照文件
             val text = if (slim.length <= UI_DUMP_INLINE_CHARS) {
+                lastSnapshot.set(null)
                 slim
             } else {
+                val file = File(ToolSnapshot.dir(context), "ui_dump_${System.currentTimeMillis()}.txt")
+                ToolSnapshot.save(file, slim)
+                lastSnapshot.set(file)
                 ToolSnapshot.summary(file, keyLines = { it.startsWith('[') }, tailLines = 60)
             }
             listOf(UIMessagePart.Text(text))

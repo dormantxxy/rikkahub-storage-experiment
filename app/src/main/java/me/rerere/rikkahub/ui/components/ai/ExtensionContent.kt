@@ -112,6 +112,9 @@ fun SkillsContent(
     /** 内置 GitHub 能力开关（绑定助手 LocalToolOption.Github） */
     githubEnabled: Boolean = false,
     onGithubToggle: (Boolean) -> Unit = {},
+    /** 内置 APK 逆向能力开关（绑定助手 LocalToolOption.ApkReverse） */
+    apkReverseEnabled: Boolean = false,
+    onApkReverseToggle: (Boolean) -> Unit = {},
 ) {
     ExtensionList(
         items = skills,
@@ -119,7 +122,12 @@ fun SkillsContent(
         contentPadding = contentPadding,
         onManage = onManage,
         key = { it.skillDir.absolutePath },
-        header = { GithubToggleRow(enabled = githubEnabled, onToggle = onGithubToggle) },
+        header = {
+            Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+                GithubToggleRow(enabled = githubEnabled, onToggle = onGithubToggle)
+                ApkReverseToggleRow(enabled = apkReverseEnabled, onToggle = onApkReverseToggle)
+            }
+        },
     ) { skill, shapes ->
         ExtensionListItem(
             title = skill.name,
@@ -181,6 +189,37 @@ private fun GithubToggleRow(enabled: Boolean, onToggle: (Boolean) -> Unit) {
                 Text("GitHub")
                 Text(
                     text = "内置能力：仓库 / 提交 / Issue / PR / 构建 / 发布 读写（需先在技能页配置 Token）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(checked = enabled, onCheckedChange = null)
+        }
+    }
+}
+
+/** 内置 APK 逆向能力的开关行，样式与 GitHub 行一致。 */
+@Composable
+private fun ApkReverseToggleRow(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    Surface(
+        onClick = { onToggle(!enabled) },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("APK 逆向")
+                Text(
+                    text = "打开 / 检查 / 反汇编 / 重建签名（纯本地，无需 root 与命令行）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

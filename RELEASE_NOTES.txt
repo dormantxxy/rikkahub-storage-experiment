@@ -1,10 +1,13 @@
-## 本次构建更新（实验分支 build18）
+## 本次构建更新（tool-storage-and-apk-install-analysis）
 
-### 聊天页 UI 100% 原版 + 存储升级为「单文件顺序块（data.jsonl）+ mmap 偏移索引」
-- **UI/滚动 0 改动**：`ChatPage`、`ChatList`、`ChatScrollAnchor`、`ChatListPreview`、`ChatVM` 保持与 `sync-341` 原版源码逐字一致（`ChatPage` 仅多一行 `koinViewModel(key = id.toString())` 保证切会话独立定位）。
-- **存储替换 `MessageFileStore` 内部实现（对外接口签名完全不变）**：
-  - 每个会话只有 `<id>/data.jsonl`（每行一条节点 JSON，顺序追加）+ `<id>/index.json`（有序 id 与 `(offset,length)` 索引）。
-  - **读全量**：一次 mmap 映射 `data.jsonl`，按索引偏移直接读内存切片解析，不再打开几百个小文件；索引缺失时自动扫 `data.jsonl` 重建。
-  - **写变更**：按 id 和内容比对，未变化的节点直接复用旧偏移（0 字节写入），只把**变化的节点字节追加**到文件末尾，再原子替换索引文件——即使上层传 `fullRewrite=true` 也只做增量追加。
-  - **自动迁移与压缩**：旧 `<id>/m/*.jsonl` 首次读取自动迁移并清理旧目录；垃圾空洞字节超过 25% 且文件超 4MB 时自动原子压缩。
-  - **备份与附件引用兼容**：数据文件后缀仍为 `.jsonl`，备份打包与 `hasFileReference` 原样兼容（附件引用索引补扫 `<id>/data.jsonl`）。
+### 1. 快照与截断落盘清理（3 处修复）
+- `ToolSnapshot` 写新快照时自动清理目录中超过 3 天的旧 `.txt` 快照文件，避免 `files/tool_outputs` 无限堆积；3 天内活跃快照不受影响。
+- `logcat` 带 `filter` 参数时，过滤结果写入临时文件后原子替换原始日志文件，同一时刻只保留一份快照文件，不再额外残留未过滤副本与 `_filtered_` 文件。
+- `ui_dump` 紧凑列表 ≤ 12,000 字符直接内联返回时不再写快照文件（0 落盘），仅超长需分段续读时才写快照。
+
+### 2. `manage_apps` 工具增强
+- 新增 `install` action：原位覆盖安装 APK，**不复制到 `/data/local/tmp/`、零临时副本文件**。优先 `pm install -r -d -t <原路径>`；若遇到 SELinux/FUSE 限制（`Unable to open file` 等），自动降级为 `cat <原路径> | pm install -r -d -t -S <字节数>` 管道流安装。签名冲突（`UPDATE_INCOMPATIBLE`）不自动卸载丢数据，返回明确提示与已装包版本/签名信息；支持 `allow_downgrade`（默认 true）。安装前自动 `am force-stop` 目标包。
+- `launch_app` 改为优先 `cmd package resolve-activity --brief` 解析入口 Activity 后 `am start -n`，避免 `monkey` 改写系统 `accelerometer_rotation` 屏幕方向设置（解析失败才回退 monkey）。
+
+### 3. 拓展商店图标
+- 卡片图标支持 Simple Icons（`https://cdn.simpleicons.org/<slug>`）自动拉取：本地 `cacheDir/ext_icons/<slug>.svg` 有缓存时直接显示且零网络请求；未命中缓存才后台拉取一次写入本地缓存；404/失败回退彩色首字母色块（本次会话不再重试）。

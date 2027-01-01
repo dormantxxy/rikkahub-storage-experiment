@@ -95,4 +95,9 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("github")
     data object Github : LocalToolOption()
+
+    /** APK 逆向：打开/检查/反汇编/重建签名（纯 Kotlin，无需 root/Shizuku/cli）。 */
+    @Serializable
+    @SerialName("apk_reverse")
+    data object ApkReverse : LocalToolOption()
 }

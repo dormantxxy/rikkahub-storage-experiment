@@ -16,8 +16,22 @@ internal object ToolSnapshot {
     fun dir(context: Context): File =
         File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
 
+    private const val SNAPSHOT_TTL_MS = 3L * 24 * 60 * 60 * 1000
+
     fun save(file: File, text: String) {
         file.writeText(text)
+        cleanOldSnapshots(file.parentFile)
+    }
+
+    /** 顺手清理快照目录里超过 3 天的旧快照/截断 txt，避免调试文件无限堆积；不影响 3 天内的活跃快照。 */
+    fun cleanOldSnapshots(dir: File?) {
+        val d = dir ?: return
+        if (!d.isDirectory) return
+        runCatching {
+            val cutoff = System.currentTimeMillis() - SNAPSHOT_TTL_MS
+            d.listFiles { f -> f.isFile && f.extension == "txt" && f.lastModified() < cutoff }
+                ?.forEach { runCatching { it.delete() } }
+        }
     }
 
     /** 默认摘要：元信息 + 高优关键行 + 普通关键行 + 末尾行 + 用法。单遍流式扫描，摘要本身不撑爆对话。 */

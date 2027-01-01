@@ -63,6 +63,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
@@ -445,19 +449,7 @@ private fun StoreCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Row(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .background(iconColor.copy(alpha = 0.15f), RoundedCornerShape(14.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    ext.name.take(1).uppercase(),
-                    color = iconColor,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            ExtensionIcon(ext.id, ext.name, iconColor)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -650,6 +642,57 @@ private fun DownloadRouteButton(
                     },
                 )
             }
+        }
+    }
+}
+
+private val ICON_SLUG_ALIASES = mapOf(
+    "termux.nodejs" to "nodedotjs", "termux.nodejs-lts" to "nodedotjs",
+    "termux.golang" to "go", "termux.bash" to "gnubash", "termux.openjdk-17" to "openjdk",
+    "termux.openjdk-21" to "openjdk", "termux.zsh" to "zsh", "termux.ffmpeg" to "ffmpeg",
+)
+private val failedIconSlugs = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+/** 拓展商店图标：本地缓存文件存在直接显示；不存在自动拉一次写入缓存，拉不到回退首字母色块。 */
+@Composable
+private fun ExtensionIcon(id: String, name: String, iconColor: Color) {
+    val context = LocalContext.current
+    val slug = ICON_SLUG_ALIASES[id] ?: id.removePrefix("termux.").lowercase().replace(Regex("[^a-z0-9]"), "")
+    val file = remember(slug) { File(File(context.cacheDir, "ext_icons"), "$slug.svg") }
+    var iconFile by remember(slug) { mutableStateOf(file.takeIf { it.isFile && it.length() > 0L }) }
+
+    LaunchedEffect(slug) {
+        if (iconFile != null || slug.isEmpty() || slug in failedIconSlugs) return@LaunchedEffect
+        val fetched = withContext(Dispatchers.IO) {
+            runCatching {
+                val conn = java.net.URL("https://cdn.simpleicons.org/$slug").openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 15_000
+                try {
+                    if (conn.responseCode != 200) return@runCatching null
+                    val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    if (!text.trimStart().startsWith("<svg") && !text.contains("<svg")) return@runCatching null
+                    file.parentFile?.mkdirs()
+                    val tmp = File(file.parentFile, "$slug.tmp")
+                    tmp.writeText(text)
+                    if (tmp.renameTo(file)) file else run { file.writeText(text); tmp.delete(); file }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        }
+        if (fetched != null) iconFile = fetched else failedIconSlugs.add(slug)
+    }
+
+    Box(
+        modifier = Modifier.size(46.dp).background(iconColor.copy(alpha = 0.15f), RoundedCornerShape(14.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val current = iconFile
+        if (current != null) {
+            AsyncImage(model = current, contentDescription = name, modifier = Modifier.size(30.dp))
+        } else {
+            Text(name.take(1).uppercase(), color = iconColor, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

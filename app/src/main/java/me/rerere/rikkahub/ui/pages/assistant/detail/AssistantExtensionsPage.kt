@@ -182,6 +182,15 @@ fun AssistantExtensionsPage(id: String) {
                                     }
                                     vm.update(assistant.copy(localTools = newTools))
                                 },
+                                apkReverseEnabled = assistant.localTools.contains(LocalToolOption.ApkReverse),
+                                onApkReverseToggle = { checked ->
+                                    val newTools = if (checked) {
+                                        assistant.localTools + LocalToolOption.ApkReverse
+                                    } else {
+                                        assistant.localTools.filterNot { it == LocalToolOption.ApkReverse }
+                                    }
+                                    vm.update(assistant.copy(localTools = newTools))
+                                },
                                 onManage = { navController.navigate(Screen.Skills) },
                             )
                         }

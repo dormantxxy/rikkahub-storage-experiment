@@ -180,7 +180,8 @@ class ChatToolFactory(
         val raw = runCatching {
             val key = when (toolName) {
                 "run_shell", "run_cli" -> "cwd"
-                "manage_files", "search_code", "list_file_tree" -> "path"
+                "manage_files", "search_code", "list_file_tree",
+                "apk_open", "apk_inspect", "apk_smali", "apk_build" -> "path"
                 else -> return defaultDir
             }
             args.jsonObject[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }

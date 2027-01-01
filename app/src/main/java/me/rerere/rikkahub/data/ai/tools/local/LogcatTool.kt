@@ -78,18 +78,21 @@ internal fun buildLogcatTool(executor: ShellExecutor, snapshotDir: () -> File): 
 
             var file = fullFile
             if (filter != null) {
-                val fFile = File(dir, "logcat_filtered_${System.currentTimeMillis()}.txt")
+                val tmpFiltered = File(dir, "logcat_filter_${System.currentTimeMillis()}.tmp")
                 val needle = filter.lowercase()
-                // 流式写出，避免宽泛关键字（如单字母）把几十万行一次性 join 进堆内存
-                runCatching {
+                // 流式过滤写临时文件，再替换掉原始大日志：同一时刻只保留 1 份快照文件
+                val ok = runCatching {
                     fullFile.useLines { seq ->
-                        fFile.printWriter().use { w ->
+                        tmpFiltered.printWriter().use { w ->
                             seq.filter { it.contains(needle, ignoreCase = true) }.forEach(w::println)
                         }
                     }
-                }
-                file = fFile
+                    tmpFiltered.renameTo(fullFile) || run { tmpFiltered.copyTo(fullFile, overwrite = true); tmpFiltered.delete(); true }
+                }.getOrDefault(false)
+                if (!ok) tmpFiltered.delete()
+                file = fullFile
             }
+            ToolSnapshot.cleanOldSnapshots(dir)
             lastSnapshot.set(file)
 
             if (r.exitCode != 0 && !file.exists()) {

@@ -112,6 +112,7 @@ import kotlin.uuid.Uuid
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, messageId: Uuid? = null, assistantId: Uuid? = null) {
     val vm: ChatVM = koinViewModel(
+        key = id.toString(),
         parameters = {
             parametersOf(id.toString(), assistantId?.toString())
         }
@@ -120,7 +121,21 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
-    val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val fullConversation by vm.conversation.collectAsStateWithLifecycle()
+    // 正文显示窗口：首屏只显示末尾 10 条；往上滑到剩 5 条时往前扩 10 条；跳转/地图时显示全量。
+    // 数据层 conversation 始终全量（128MB 缓存池 + 全量落盘），这里只是 subList 引用视图，发消息/流式输出零影响。
+    var visibleStart by rememberSaveable(id) { mutableStateOf(-1) }
+    LaunchedEffect(fullConversation.id, fullConversation.messageNodes.isEmpty()) {
+        if (visibleStart < 0 && fullConversation.messageNodes.isNotEmpty()) {
+            visibleStart = (fullConversation.messageNodes.size - 10).coerceAtLeast(0)
+        }
+    }
+    val fullList = fullConversation.messageNodes
+    val effectiveStart = if (visibleStart < 0) (fullList.size - 10).coerceAtLeast(0) else visibleStart.coerceIn(0, fullList.size)
+    val shownConversation = remember(fullConversation, effectiveStart) {
+        if (effectiveStart == 0) fullConversation else fullConversation.copy(messageNodes = fullList.subList(effectiveStart, fullList.size))
+    }
+    val conversation = shownConversation
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -188,21 +203,22 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
         if (drawerState.isOpen) drawerState.close()
         softwareKeyboardController?.hide()
         if (nodeId != null) {
+            visibleStart = 0
             val index = vm.prepareJumpToNode(nodeId, messageId)
             if (index >= 0) {
-                // 等 Compose 把全量列表真正排进 LazyColumn（totalItemsCount 超过 index），避免旧窗口下标越界被夹到别的消息
                 var frames = 0
                 while (chatListState.layoutInfo.totalItemsCount <= index && frames < 120) {
                     androidx.compose.runtime.withFrameNanos { }
                     frames++
                 }
-                // 负偏移让目标消息落在透明标题栏和顶部渐隐区下面完整露出（而不是顶在 0 像素被遮住半截）
                 chatListState.scrollToItem(index, scrollOffset = jumpTopOffsetPx)
             }
         } else {
             withTimeoutOrNull(3000) { while (vm.conversation.value.messageNodes.isEmpty()) delay(16) }
-            val last = vm.conversation.value.messageNodes.lastIndex
-            if (last >= 0) chatListState.scrollToItem(last)
+            val size = vm.conversation.value.messageNodes.size
+            visibleStart = (size - 10).coerceAtLeast(0)
+            val lastShown = if (size > 0) (size - visibleStart - 1).coerceAtLeast(0) else 0
+            chatListState.scrollToItem(lastShown)
         }
         vm.chatListInitialized = true
     }
@@ -499,8 +515,8 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                onLoadOlder = vm::loadOlder,
-                hasOlder = vm.hasOlder,
+                onLoadOlder = { visibleStart = (effectiveStart - 10).coerceAtLeast(0) },
+                hasOlder = effectiveStart > 0,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
@@ -548,10 +564,14 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onEnterPreview = { vm.ensureFullForPreview() },
+                onEnterPreview = { visibleStart = 0 },
                 onJumpToMessage = { index ->
                     previewMode = false
-                    scope.launch { chatListState.scrollToItem(index.coerceAtLeast(0)) }
+                    visibleStart = 0
+                    scope.launch {
+                        androidx.compose.runtime.withFrameNanos { }
+                        chatListState.scrollToItem(index.coerceAtLeast(0), scrollOffset = jumpTopOffsetPx)
+                    }
                 },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)

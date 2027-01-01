@@ -80,57 +80,19 @@ class ConversationRepository(
         return false
     }
 
-    /** 首屏读会话元数据 + 尾 10 条节点（DAO / favorites / 文件读并发） */
+    /** 读会话元数据 + 全量节点（走 128MB 对象缓存池），内存恒全量，UI 窗口切片在显示层做 */
     suspend fun getConversationWithWindow(conversationId: Uuid): Pair<Conversation, Int>? {
         val id = conversationId.toString()
-        return kotlinx.coroutines.coroutineScope {
-            val entityDeferred = async(Dispatchers.IO) { conversationDAO.getConversationById(id) }
-            val favDeferred = async(Dispatchers.IO) { favoriteDAO.getFavoriteNodeIdsOfConversation(id) }
-            val tailDeferred = async(Dispatchers.IO) { messageFileStore.loadTail(id, WINDOW_SIZE) }
-            val entity = entityDeferred.await() ?: return@coroutineScope null
-            var (nodes, start) = tailDeferred.await().let { it.nodes to it.startIndex }
-            if (nodes.isEmpty()) {
-                // 旧分片会话：首次读时迁移成一消息一文件，再取尾 10 条
-                val legacy = loadAllMessageNodes(id)
-                if (legacy.isNotEmpty()) {
-                    messageFileStore.writeAll(id, legacy, durable = true)
-                    val from = (legacy.size - WINDOW_SIZE).coerceAtLeast(0)
-                    nodes = legacy.subList(from, legacy.size)
-                    start = from
-                }
+        val entity = conversationDAO.getConversationById(id) ?: return null
+        var nodes = messageFileStore.loadAll(id)
+        if (nodes.isEmpty() && messageFileStore.hasConversation(id).not()) {
+            val legacy = loadAllMessageNodes(id)
+            if (legacy.isNotEmpty()) {
+                messageFileStore.writeAll(id, legacy, durable = true)
+                nodes = legacy
             }
-            val favIds = favDeferred.await().mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }.toSet()
-            val marked = if (favIds.isEmpty() && nodes.none { it.isFavorite }) nodes
-            else nodes.map { node ->
-                val fav = node.id in favIds
-                if (node.isFavorite == fav) node else node.copy(isFavorite = fav)
-            }
-            conversationEntityToConversation(entity, marked) to start
         }
-    }
-
-    /** 向上翻页：读更早的 10 条（文件读与 favorites 并发） */
-    suspend fun loadOlderNodes(conversationId: Uuid, endExclusive: Int): MessageFileStore.LoadedOlder {
-        val id = conversationId.toString()
-        return coroutineScope {
-            val loadedDeferred = async(Dispatchers.IO) { messageFileStore.loadOlder(id, endExclusive, WINDOW_SIZE) }
-            val favDeferred = async(Dispatchers.IO) { favoriteDAO.getFavoriteNodeIdsOfConversation(id) }
-            val loaded = loadedDeferred.await()
-            val favIds = favDeferred.await().mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }.toSet()
-            val marked = if (favIds.isEmpty() && loaded.nodes.none { it.isFavorite }) loaded.nodes
-            else loaded.nodes.map { node ->
-                val fav = node.id in favIds
-                if (node.isFavorite == fav) node else node.copy(isFavorite = fav)
-            }
-            loaded.copy(nodes = marked)
-        }
-    }
-
-    /** 读尾 [limit] 条及其全局起始序号 */
-    suspend fun loadTailWindow(conversationId: Uuid, limit: Int): Pair<List<MessageNode>, Int> {
-        val id = conversationId.toString()
-        val tail = messageFileStore.loadTail(id, limit)
-        return applyFavorites(id, tail.nodes) to tail.startIndex
+        return conversationEntityToConversation(entity, applyFavorites(id, nodes)) to 0
     }
 
 

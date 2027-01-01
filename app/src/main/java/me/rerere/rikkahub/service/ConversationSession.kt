@@ -59,32 +59,16 @@ class ConversationSession(
     @Volatile
     var isInitialized = false
         private set
-    /** 内存 messageNodes[0] 对应的磁盘全局序号（UI 窗口模式） */
+    /** 数据层恒为全量（windowStart=0），窗口切片只在 ChatPage 显示层完成 */
     @Volatile
     var windowStart: Int = 0
-        set(value) { field = value }
-
-    /** UI 上滑加载更早的 10 条：前置到内存窗口，全局序号前移 */
-    fun prependWindow(nodes: List<MessageNode>, startIndex: Int) {
-        if (nodes.isEmpty()) return
-        synchronized(this) {
-            val current = _state.value
-            val existingIds = current.messageNodes.mapTo(HashSet()) { it.id }
-            val add = nodes.filterNot { it.id in existingIds }
-            if (add.isEmpty()) return@synchronized
-            val updated = current.copy(messageNodes = add + current.messageNodes)
-            _state.value = updated
-            windowStart = startIndex
-            if (lastWritten === current) lastWritten = updated
-        }
-    }
 
     /** 按需补齐内存里完整 messageNodes 的回调（由 ChatService 注入） */
     private var fullNodesLoader: (suspend () -> List<MessageNode>)? = null
     private val fullNodesMutex = Mutex()
     @Volatile
     private var fullNodesLoaded = false
-    val windowIsFull: Boolean get() = fullNodesLoaded
+    val windowIsFull: Boolean get() = true
 
     fun setFullNodesLoader(loader: suspend () -> List<MessageNode>) {
         fullNodesLoader = loader
@@ -108,29 +92,7 @@ class ConversationSession(
         }
     }
 
-    /** 按尾部若干条展开窗口，避免为小操作读全量 */
-    suspend fun ensureTailNodes(limit: Int) {
-        if (fullNodesLoaded || !isInitialized) return
-        fullNodesMutex.withLock {
-            if (fullNodesLoaded) return
-            val loader = tailNodesLoader ?: return
-            val (nodes, start) = loader(limit)
-            synchronized(this) {
-                val current = _state.value
-                if (nodes.size >= current.messageNodes.size && start <= windowStart) {
-                    val updated = current.copy(messageNodes = nodes)
-                    _state.value = updated
-                    windowStart = start
-                    if (lastWritten === current) lastWritten = updated
-                }
-            }
-        }
-    }
-
-    private var tailNodesLoader: (suspend (Int) -> Pair<List<MessageNode>, Int>)? = null
-    fun setTailNodesLoader(loader: suspend (Int) -> Pair<List<MessageNode>, Int>) {
-        tailNodesLoader = loader
-    }
+    suspend fun ensureTailNodes(limit: Int) {}
 
     // 上次落库、加载或新建时的状态，内存还是这个实例就说明没有要落库的修改；只在 writeMutex 内修改
     private var lastWritten: Conversation = initial

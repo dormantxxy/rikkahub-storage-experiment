@@ -115,6 +115,7 @@ fun ChatList(
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     // 无论点菜单还是手势左滑进入地图，展开过程中（progress > 0 且非纯返回）提前补齐正文为全量，保证高亮坐标一致
     LaunchedEffect(previewMode) { if (previewMode) onEnterPreview() }
+    LaunchedEffect(Unit) { snapshotFlow { previewProgress.value > 0f }.collect { if (it) onEnterPreview() } }
     val scope = rememberCoroutineScope()
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val currentOnPreviewModeChange by rememberUpdatedState(onPreviewModeChange)

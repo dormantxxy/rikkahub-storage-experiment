@@ -1,10 +1,16 @@
 ## 本次构建更新（实验分支 build14）
 
-### 搜索精准定位增强
-- 修复点搜索结果「跳不到目标消息 / 停在别的消息 / 顶栏遮住半截」：原因为全量列表还没排到 LazyColumn 上就越界 `scrollToItem`（被夹到旧窗口最后一条），且 `scrollOffset=0` 会让消息顶在透明顶栏下方渐隐处。现在等待 LazyColumn 实际条目数覆盖目标下标（最多等 120 帧）后再滚，并留出 96dp 顶部偏移让整条目标消息完整露出。
+### 核心重构：显示层按需窗口 + 数据层恒全量（最稳架构）
+- **数据层 `ConversationSession` 内存里始终是完整全量**（128MB 对象缓存池让全量读取毫秒级完成），因此：落盘永远写全量/安全增量，绝不误删窗口外消息；发消息、重新生成、流式输出、切分支、拼 AI 上下文全部走原版同一条全量路径，零分叉。
+- **正文屏幕显示按需窗口**（只在 `ChatPage` 用十几行 `subList` 引用视图实现，零拷贝、0 磁盘 IO）：
+  - 首屏/冷启动/切换对话：只显示末尾 10 条，稳稳停在最后一条；
+  - 往上滑到离顶部剩 5 条时：立即往前多展开 10 条（数据已在内存，瞬间接上），位置不跳动；
+  - 发消息/流式生成时：新消息直接跟在底部继续显示，上方展开的历史保持原样。
+- **根治切换对话串消息/定位错**：`ChatPage` 的 `koinViewModel` 加上 `key = id.toString()`，切换会话必用新会话自己的 ViewModel（之前默认按类名缓存会复用旧会话 VM）。
+- 同步清理了之前会话层窗口同步、窗口落盘分支等复杂补丁，代码更短更安全。
 
-### 修复
-- **搜索崩溃**：移除 FTS SQL 里的 `GROUP BY`（FTS5 的 `simple_snippet` 不支持聚合上下文，之前会抛异常崩溃），改为在 Kotlin 侧 `distinctBy { it.nodeId }` 去重，SQL 恢复原样。
-- **地图高亮对齐原版效果**：在你现有窗口+缓存方案上改——进入地图（点菜单或手势滑入）时调一次现成的 `ensureFullNodes()`（走 128MB 缓存池瞬间完成）把正文会话补齐全量，地图直接沿用原版的 `firstIndex..lastIndex` 区间高亮与 `scrollToItem((currentRound - 1))` 定位，点卡片回正文直接 `scrollToItem(firstIndex)`。比上一版净删 47 行。
-- **切换对话停底部**：保留 `LazyListState` 初始落底 + 一次同步 `scrollToItem(lastIndex)`，去掉旧 `topAnchor` 干扰。
-- **搜索抽屉自动收起**：跳转进聊天页立即关抽屉，并用 `LifecycleResumeEffect` 兜底关掉残留的抽屉状态。
+### 地图与搜索（保留已修复项）
+- 地图高亮完全沿用原版 `firstIndex..lastIndex` 区间高亮与定位效果：进入地图（菜单或左滑露出地图）即把显示窗口设为全量（`visibleStart = 0`），`currentIndex` 实时读 `chatListState.firstVisibleItemIndex`；点卡片回正文滚到对应 `firstIndex` 并留 96dp 顶栏间距。
+- 搜索崩溃修复：FTS 查询去掉 `GROUP BY`，改 Kotlin `distinctBy { it.nodeId }` 去重，`simple_snippet` 恢复正常。
+- 搜索精准跳转：跳转前展开全量（`visibleStart = 0`），等 LazyColumn 条目数覆盖目标下标后 `scrollToItem` 并带顶部偏移，完整露在标题栏下方。
+- 自动收侧栏抽屉：进入/回到聊天页立即关闭抽屉并用 `LifecycleResumeEffect` 兜底。

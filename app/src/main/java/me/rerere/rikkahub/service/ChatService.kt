@@ -265,22 +265,7 @@ class ChatService(
     }
 
     /** UI 上滑按需加载更早的 10 条，前插到会话窗口 */
-    suspend fun loadOlderNodes(conversationId: Uuid): Boolean {
-        val session = sessionManager.get(conversationId) ?: return false
-        if (!session.isInitialized) return false
-        val start = session.windowStart
-        if (start == 0) return false
-        val loaded = conversationRepo.loadOlderNodes(conversationId, start)
-        session.prependWindow(loaded.nodes, loaded.nextStart)
-        return loaded.nodes.isNotEmpty()
-    }
-
-    fun getWindowStart(conversationId: Uuid): Int = sessionManager.get(conversationId)?.windowStart ?: 0
-
-    /** 打开对话地图前把会话补齐为全量（走 128MB 缓存），使地图下标与聊天列表 firstVisibleItemIndex 同一坐标系 */
-    suspend fun ensureConversationFull(conversationId: Uuid) {
-        sessionManager.get(conversationId)?.takeIf { it.isInitialized }?.ensureFullNodes()
-    }
+    fun getWindowStart(conversationId: Uuid): Int = 0
 
     /**
      * 搜索/收藏跳转准备：确保会话初始化并补齐全量节点（优先命中 128MB 对象缓存，几乎不读盘），
@@ -385,7 +370,6 @@ class ChatService(
             create = { newConversation(session.id) },
         )
         session.setFullNodesLoader { conversationRepo.loadAllNodesFromFiles(session.id) }
-        session.setTailNodesLoader { limit -> conversationRepo.loadTailWindow(session.id, limit) }
     }
 
     /** 持有会话引用并确保已加载后执行 [block]；[createIfMissing] 为 false 时数据库里没有就抛 NotFoundException */
@@ -1008,7 +992,6 @@ class ChatService(
     }
 
     private suspend fun finishInterruptedPendingTools(session: ConversationSession) = withContext(Dispatchers.Default) {
-        session.ensureTailNodes(32)
         session.tryUpdate { it.cancelInterruptedTools() }
         session.flush()
     }

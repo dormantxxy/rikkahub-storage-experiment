@@ -277,9 +277,10 @@ class ChatService(
 
     fun getWindowStart(conversationId: Uuid): Int = sessionManager.get(conversationId)?.windowStart ?: 0
 
-    /** 对话地图独立全量读取（走 128MB 缓存与收藏对齐），不改写当前正文会话窗口和滚动位置 */
-    suspend fun loadPreviewAllNodes(conversationId: Uuid): List<MessageNode> =
-        conversationRepo.loadPreviewAll(conversationId)
+    /** 打开对话地图前把会话补齐为全量（走 128MB 缓存），使地图下标与聊天列表 firstVisibleItemIndex 同一坐标系 */
+    suspend fun ensureConversationFull(conversationId: Uuid) {
+        sessionManager.get(conversationId)?.takeIf { it.isInitialized }?.ensureFullNodes()
+    }
 
     /**
      * 搜索/收藏跳转准备：确保会话初始化并补齐全量节点（优先命中 128MB 对象缓存，几乎不读盘），

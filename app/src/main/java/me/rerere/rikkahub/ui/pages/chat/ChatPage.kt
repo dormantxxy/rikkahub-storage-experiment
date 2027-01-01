@@ -80,8 +80,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.model.Assistant
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.first
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -185,37 +184,23 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
     LaunchedEffect(id, nodeId, messageId) {
         vm.chatListInitialized = false
-        if (drawerState.isOpen) {
-            drawerState.close()
-        }
+        if (drawerState.isOpen) drawerState.close()
         softwareKeyboardController?.hide()
         if (nodeId != null) {
-            val targetIndex = runCatching { vm.prepareJumpToNode(nodeId, messageId) }.getOrDefault(-1)
-            var attempts = 0
-            var scrollIndex = -1
-            while (attempts < 120) {
-                val idx = vm.conversation.value.messageNodes.indexOfFirst { it.id == nodeId }
-                if (idx >= 0) { scrollIndex = idx; break }
-                attempts++
-                kotlinx.coroutines.delay(16)
-            }
-            val list = vm.conversation.value.messageNodes
-            val target = if (scrollIndex >= 0) scrollIndex else targetIndex
-            if (list.isNotEmpty()) chatListState.scrollToItem(target.coerceIn(0, list.lastIndex))
-            vm.chatListInitialized = true
+            // prepareJumpToNode 挂起完成后正文已是全量且分支已切好，直接按返回的全量下标滚动
+            val index = vm.prepareJumpToNode(nodeId, messageId)
+            if (index >= 0) chatListState.scrollToItem(index)
         } else {
-            withTimeoutOrNull(3000) {
-                while (vm.conversation.value.messageNodes.isEmpty()) kotlinx.coroutines.delay(16)
-            }
-            if (vm.conversation.value.messageNodes.isNotEmpty()) {
-                // 同步挂起滚动到底，并再等一帧用最新列表大小复核，确保切会话和冷启动都稳稳停在末尾
-                chatListState.scrollToItem(vm.conversation.value.messageNodes.lastIndex)
-                androidx.compose.runtime.withFrameNanos { }
-                val last = vm.conversation.value.messageNodes.lastIndex
-                if (last >= 0) chatListState.scrollToItem(last)
-            }
-            vm.chatListInitialized = true
+            withTimeoutOrNull(3000) { while (vm.conversation.value.messageNodes.isEmpty()) delay(16) }
+            val last = vm.conversation.value.messageNodes.lastIndex
+            if (last >= 0) chatListState.scrollToItem(last)
         }
+        vm.chatListInitialized = true
+    }
+    // 兜底：即使跳回同一 nodeId 参数未变，只要页面重新回到 RESUMED 且抽屉开着就收掉
+    LifecycleResumeEffect(Unit) {
+        if (drawerState.isOpen) scope.launch { drawerState.close() }
+        onPauseOrDispose { }
     }
 
     // 上滑前插 10 条会改变后续项 index；记住当前首个可见消息的 id，
@@ -554,17 +539,10 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onLoadPreviewAll = { vm.loadPreviewAllNodes() },
-                onJumpToNode = { targetNodeId ->
-                    scope.launch {
-                        vm.jumpFromPreviewToNode(targetNodeId)
-                        previewMode = false
-                        val index = withTimeoutOrNull(2000) {
-                            snapshotFlow { vm.conversation.value.messageNodes.indexOfFirst { n -> n.id == targetNodeId } }
-                                .first { it >= 0 }
-                        } ?: -1
-                        if (index >= 0) chatListState.scrollToItem(index)
-                    }
+                onEnterPreview = { vm.ensureFullForPreview() },
+                onJumpToMessage = { index ->
+                    previewMode = false
+                    scope.launch { chatListState.scrollToItem(index.coerceAtLeast(0)) }
                 },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)

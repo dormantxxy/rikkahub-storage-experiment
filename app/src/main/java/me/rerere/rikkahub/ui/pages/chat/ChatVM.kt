@@ -86,12 +86,8 @@ class ChatVM(
     var loadingOlder by mutableStateOf(false)
     val hasOlder: Boolean get() = chatService.getWindowStart(_conversationId) > 0
 
-    /** 对话地图全量加载：走缓存池，不动正文窗口；返回完整节点列表供地图卡片使用 */
-    suspend fun loadPreviewAllNodes(): List<MessageNode> = chatService.loadPreviewAllNodes(_conversationId)
-
-    /** 地图点击某轮卡片跳回正文：把正文会话切到该节点附近窗口或全量后精准滚动 */
-    suspend fun jumpFromPreviewToNode(nodeId: kotlin.uuid.Uuid): Int =
-        chatService.prepareJumpToNode(_conversationId, nodeId)
+    /** 打开对话地图：把正文会话补齐为全量（128MB 缓存加速），高亮下标即可用源码原逻辑 */
+    suspend fun ensureFullForPreview() = chatService.ensureConversationFull(_conversationId)
 
     /** 搜索/收藏跳转：加载全量（优先走 128MB 缓存）并切到命中分支，返回目标节点下标（-1 表示不存在） */
     suspend fun prepareJumpToNode(nodeId: kotlin.uuid.Uuid, messageId: kotlin.uuid.Uuid? = null): Int =

@@ -1,11 +1,7 @@
-## 本次构建更新（实验分支：存储层重构 build12）
+## 本次构建更新（实验分支 build13）
 
-### 紧急修复
-- **修复搜索输入关键词即崩溃**：上一版在 FTS 查询里加了 `GROUP BY node_id`，导致 FTS5 辅助函数 `simple_snippet` 报 `unable to use function simple_snippet in the requested context`。已移除 SQL 的 `GROUP BY`，改为在 Kotlin 拿到结果后用一行 `distinctBy { it.nodeId }` 按节点去重，SQL 完全恢复原样。
-
-### 本版本完整功能（含 build11 已加入内容）
-1. **128MB 跨会话对象缓存池**：挂在 `MessageFileStore`（不受会话 5 秒空闲回收影响），存解析好的对象；写盘成功后才同步缓存、删会话清缓存；超大会话（估算 >48MB）不入池；低内存 `onTrimMemory` 释放，App 被杀自动归零；后台索引重建走不污染缓存的通道。
-2. **正文滑动按需与切换定位修复**：首屏尾 10 条，滑到剩 5 条时提前预取下一批 10 条；修复切换对话停在第一条的问题（初始下标直接落底 + 同步 `scrollToItem` 校准，去掉顶部占位行与旧 `topAnchor` 干扰）。
-3. **搜索跳转修复 + 自动收侧栏**：跳转前收键盘、进页收抽屉侧栏；跳转时全量就位后按节点 id 精确滚动并切到命中分支（`messageId`）。
-4. **对话地图纯全量**：独立从缓存池加载全量轮次卡片（不动正文窗口位置），全对话关键词搜索，点卡片按节点 id 精准跳回正文。
-5. **旧路径与备份补全**：`getConversationById` 等读路径改走新 `m/` 目录；旧表迁移直写 `m/`；删除会话清理 `m/`；统计与附件引用纳入 `m/`；备份递归打包 `<id>/m/` 并在恢复前清理旧文件；`writeAll` 复用项目现成的安全目录替换写法。
+### 修复
+- **搜索崩溃**：移除 FTS SQL 里的 `GROUP BY`（FTS5 的 `simple_snippet` 不支持聚合上下文，之前会抛异常崩溃），改为在 Kotlin 侧 `distinctBy { it.nodeId }` 去重，SQL 恢复原样。
+- **地图高亮对齐原版效果**：在你现有窗口+缓存方案上改——进入地图（点菜单或手势滑入）时调一次现成的 `ensureFullNodes()`（走 128MB 缓存池瞬间完成）把正文会话补齐全量，地图直接沿用原版的 `firstIndex..lastIndex` 区间高亮与 `scrollToItem((currentRound - 1))` 定位，点卡片回正文直接 `scrollToItem(firstIndex)`。比上一版净删 47 行。
+- **切换对话停底部**：保留 `LazyListState` 初始落底 + 一次同步 `scrollToItem(lastIndex)`，去掉旧 `topAnchor` 干扰。
+- **搜索抽屉自动收起**：跳转进聊天页立即关抽屉，并用 `LifecycleResumeEffect` 兜底关掉残留的抽屉状态。

@@ -46,7 +46,6 @@ import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.withContext
@@ -87,8 +86,9 @@ import kotlin.uuid.Uuid
 private data class PreviewRound(
     // 这一轮第一个节点的 id，用作列表 key
     val id: Uuid,
-    // 这一轮最后一个节点的 id（含），用来判断当前阅读位置是否落在本轮
-    val lastId: Uuid,
+    // 点击跳转的目标，取这一轮第一个节点
+    val firstIndex: Int,
+    val lastIndex: Int,
     val user: UIMessage?,
     val reply: UIMessage?,
     // 去掉 Markdown 标记、折叠空白后的纯文本，搜索和摘要都用它
@@ -104,27 +104,28 @@ private data class PreviewRound(
 }
 
 private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
-    val groups = mutableListOf<MutableList<MessageNode>>()
-    forEach { node ->
+    val groups = mutableListOf<MutableList<IndexedValue<MessageNode>>>()
+    forEachIndexed { index, node ->
         // 检查点本身是 USER 消息会自己开一组；它后面的节点也要另起一组，不能并进检查点卡片
-        val afterCheckpoint = groups.lastOrNull()?.last()?.currentMessage?.isContextCheckpoint == true
+        val afterCheckpoint = groups.lastOrNull()?.last()?.value?.currentMessage?.isContextCheckpoint == true
         if (node.currentMessage.role == MessageRole.USER || groups.isEmpty() || afterCheckpoint) {
             groups.add(mutableListOf())
         }
-        groups.last().add(node)
+        groups.last().add(IndexedValue(index, node))
     }
     return groups.map { group ->
-        val user = group.first().currentMessage.takeIf { it.role == MessageRole.USER }
-        val replies = group.map { it.currentMessage }.filter { it.role != MessageRole.USER }
+        val user = group.first().value.currentMessage.takeIf { it.role == MessageRole.USER }
+        val replies = group.map { it.value.currentMessage }.filter { it.role != MessageRole.USER }
         PreviewRound(
-            id = group.first().id,
-            lastId = group.last().id,
+            id = group.first().value.id,
+            firstIndex = group.first().index,
+            lastIndex = group.last().index,
             user = user,
             reply = replies.lastOrNull(),
             userText = user?.let { PreviewTextCache.get(it) }.orEmpty(),
             replyText = replies.map { PreviewTextCache.get(it) }.filter { it.isNotEmpty() }.joinToString(" "),
             replyParts = replies.flatMap { it.parts },
-            favorite = group.any { it.isFavorite },
+            favorite = group.any { it.value.isFavorite },
             checkpoint = user?.isContextCheckpoint == true,
         )
     }
@@ -142,20 +143,17 @@ internal fun ChatListPreview(
     listState: LazyListState,
     settings: Settings,
     hazeState: HazeState,
-    onLoadAll: suspend () -> List<MessageNode>,
-    onJumpToNode: (Uuid) -> Unit,
+    onJumpToMessage: (Int) -> Unit,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val query = searchQuery.trim()
 
-    // 对话地图是纯全量的轮次卡片表：独立从缓存池加载全量（不动正文聊天窗口的位置和窗口大小）。
-    val previewNodes by produceState<List<MessageNode>?>(initialValue = null, conversation.id) {
-        value = onLoadAll()
-    }
-    val nodes: List<MessageNode> = previewNodes ?: conversation.messageNodes
-    val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null, nodes) {
-        val cur = nodes
-        value = withContext(Dispatchers.Default) { cur.toPreviewRounds() }
+    // 进入地图前正文已补齐全量（见 ChatPage），此处直接用 conversation.messageNodes 保持原版下标逻辑
+    val nodes by rememberUpdatedState(conversation.messageNodes)
+    val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null) {
+        snapshotFlow { nodes }
+            .conflate()
+            .collect { value = withContext(Dispatchers.Default) { it.toPreviewRounds() } }
     }
     val rounds = loadedRounds.orEmpty()
     val filtered = remember(rounds, query) {
@@ -169,30 +167,12 @@ internal fun ChatListPreview(
         settings.providers.flatMap { it.models }.associateBy { it.id }
     }
 
-    // 打开时的阅读位置；概览期间聊天列表不动，记一次就够
-    // 当前阅读位置落在哪一轮：从正文窗口可见首项的 nodeId 在全量列表里定位（正文窗口可能只加载尾 10 条，下标不同步）
-    val anchorNodeId = remember(conversation.id) {
-        val firstIdx = chatListState.firstVisibleItemIndex
-        conversation.messageNodes.getOrNull(firstIdx)?.id
-            ?: conversation.messageNodes.lastOrNull()?.id
-    }
-    val currentRound = remember(rounds, anchorNodeId, nodes) {
-        val nodeId = anchorNodeId ?: return@remember -1
-        if (rounds.isEmpty()) return@remember -1
-        val posOf = HashMap<Uuid, Int>(nodes.size)
-        nodes.forEachIndexed { i, n -> posOf[n.id] = i }
-        val nodePos = posOf[nodeId] ?: return@remember -1
-        rounds.indexOfFirst { round ->
-            val start = posOf[round.id] ?: return@indexOfFirst false
-            val end = posOf[round.lastId] ?: return@indexOfFirst false
-            nodePos in start..end
-        }
-    }
-    // listState 由外部持有（顶栏胶囊要读它），每次打开都重新定位：停在当前轮的前一轮，让上面露出一点上下文。
-    // 要等卡片算出来、列表里有内容之后才能滚
+    // 原版高亮判断（直接读实时 firstVisibleItemIndex：进入地图补齐全量后下标自动校正为全量下标）
+    val currentIndex = chatListState.firstVisibleItemIndex
     val loaded = loadedRounds != null
     LaunchedEffect(loaded) {
         if (!loaded) return@LaunchedEffect
+        val currentRound = rounds.indexOfFirst { currentIndex in it.firstIndex..it.lastIndex }
         listState.scrollToItem((currentRound - 1).coerceAtLeast(0))
     }
     // 搜索框固定在列表外，滚到中间时改搜索词，结果要从头看
@@ -243,12 +223,12 @@ internal fun ChatListPreview(
             items(items = filtered, key = { it.id }) { round ->
                 // 点击跳转：按节点 id 重新定位下标（重放、删节点后位置会变，不能存旧下标）。
                 // 节点已经不在了就什么也不做，不能传 -1 下去
-                val jumpTo = { onJumpToNode(round.id) }
+                val jumpTo = { onJumpToMessage(round.firstIndex) }
                 if (round.checkpoint) {
                     PreviewCheckpointCard(
                         round = round,
                         query = query,
-                        isCurrent = rounds.getOrNull(currentRound)?.id == round.id,
+                        isCurrent = currentIndex in round.firstIndex..round.lastIndex,
                         onClick = jumpTo,
                         modifier = Modifier.animateItem(),
                     )
@@ -260,7 +240,7 @@ internal fun ChatListPreview(
                     query = query,
                     assistant = assistant,
                     model = reply?.let { it.modelId?.let(modelById::get) ?: it.snapshotModel() },
-                    isCurrent = rounds.getOrNull(currentRound)?.id == round.id,
+                    isCurrent = currentIndex in round.firstIndex..round.lastIndex,
                     onClick = jumpTo,
                     modifier = Modifier.animateItem(),
                 )

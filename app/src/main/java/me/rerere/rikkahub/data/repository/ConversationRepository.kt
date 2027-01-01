@@ -135,9 +135,6 @@ class ConversationRepository(
 
 
 
-    /** 对话地图全量加载：优先命中 128MB 对象缓存，并对齐收藏标记 */
-    suspend fun loadPreviewAll(conversationId: Uuid): List<MessageNode> =
-        loadAllNodesFromFiles(conversationId)
 
     /** 按序号范围补齐全量（service 层需要完整列表时调用） */
     suspend fun loadAllNodesFromFiles(conversationId: Uuid): List<MessageNode> {

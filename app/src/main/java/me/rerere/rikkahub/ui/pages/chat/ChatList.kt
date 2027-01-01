@@ -103,16 +103,18 @@ fun ChatList(
     onClickSuggestion: (String) -> Unit = {},
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
-    onJumpToNode: (Uuid) -> Unit = {},
+    onJumpToMessage: (Int) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onLoadOlder: () -> Unit = {},
     hasOlder: Boolean = false,
-    onLoadPreviewAll: suspend () -> List<MessageNode> = { conversation.messageNodes },
+    onEnterPreview: () -> Unit = {},
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
+    // 无论点菜单还是手势左滑进入地图，展开过程中（progress > 0 且非纯返回）提前补齐正文为全量，保证高亮坐标一致
+    LaunchedEffect(previewMode) { if (previewMode) onEnterPreview() }
     val scope = rememberCoroutineScope()
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val currentOnPreviewModeChange by rememberUpdatedState(onPreviewModeChange)
@@ -196,8 +198,7 @@ fun ChatList(
                     listState = previewListState,
                     settings = settings,
                     hazeState = hazeState,
-                    onLoadAll = onLoadPreviewAll,
-                    onJumpToNode = onJumpToNode,
+                    onJumpToMessage = onJumpToMessage,
                 )
             }
         }

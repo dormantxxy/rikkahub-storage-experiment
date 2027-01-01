@@ -1563,7 +1563,11 @@ class ChatService(
         conversationId: Uuid,
         messageId: Uuid
     ): Conversation {
-        val source = withLoadedSession(conversationId) { it.state.value }
+        // fork 复制从头到目标消息的全部历史，窗口态只有尾 10 条，必须先补全量
+        val source = withLoadedSession(conversationId) { session ->
+            session.ensureFullNodes()
+            session.state.value
+        }
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)
         val fork = source.fork(messageId, existingTitles, copyFile = ::copyChatFile)
             ?: throw NotFoundException("Message not found")

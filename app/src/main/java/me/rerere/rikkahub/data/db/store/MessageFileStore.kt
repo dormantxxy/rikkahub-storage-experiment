@@ -133,6 +133,16 @@ class MessageFileStore(
         mutex.withLock {
             val dir = dirOf(conversationId)
             if (!dir.exists() && !dir.mkdirs()) return@withLock false
+            // id 对齐校验：窗口覆盖的每个序号上，磁盘文件必须属于同一个节点 id。
+            // 不一致说明发生了窗口无法表达的结构变化（删/插导致错位），返回 false 交给调用方全量重写，
+            // 否则后面的节点会整体错位重写到错误序号，造成消息重复/丢失。
+            val files = filesOf(conversationId)
+            for (offset in nodes.indices) {
+                val i = startIndex + offset
+                if (i < files.size && files[i].name != "m%06d_%s.jsonl".format(i, nodes[offset].id.toString())) {
+                    return@withLock false
+                }
+            }
             if (nodes.isEmpty()) {
                 if (fullRewrite) {
                     filesOf(conversationId).forEach { runCatching { it.delete() } }
@@ -140,6 +150,8 @@ class MessageFileStore(
                 }
                 return@withLock true
             }
+            // 缓存只在结构变化时失效（覆盖写同 id 同序号不影响列表）
+            var indexDirty = false
             for (offset in nodes.indices) {
                 val i = startIndex + offset
                 val node = nodes[offset]
@@ -149,14 +161,31 @@ class MessageFileStore(
                 val existing = runCatching { out.readBytes() }.getOrNull()?.toString(Charsets.UTF_8)
                 if (existing == content) continue
                 // 同一序号若存在旧 id 文件（分支切换），先删旧文件
-                dir.listFiles { f -> f.isFile && f.name.startsWith("m%06d_".format(i)) && f != out }
-                    ?.forEach { runCatching { it.delete() } }
+                val stale = dir.listFiles { f -> f.isFile && f.name.startsWith("m%06d_".format(i)) && f != out }
+                if (!stale.isNullOrEmpty()) {
+                    stale.forEach { runCatching { it.delete() } }
+                    indexDirty = true
+                }
                 FileOutputStream(out, false).use { f ->
                     f.write(content.toByteArray(Charsets.UTF_8))
                     f.flush()
                     if (durable) runCatching { f.fd.sync() }
                 }
+                val cache = indexCache[conversationId]
+                if (cache != null && i >= cache.size) indexDirty = true
             }
+            // 全量重写时节点数可能变少（删除消息）：清掉尾部多余的旧序号文件
+            if (fullRewrite) {
+                val keep = startIndex + nodes.size
+                dir.listFiles { f -> f.isFile && f.name.matches(Regex("m\\d{6}_[0-9a-f-]+\\.jsonl")) }
+                    ?.filter { it.name.removePrefix("m").take(6).toIntOrNull() ?: Int.MAX_VALUE >= keep }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { removed ->
+                        removed.forEach { runCatching { it.delete() } }
+                        indexDirty = true
+                    }
+            }
+            if (indexDirty) invalidateIndex(conversationId)
             true
         }
     }
@@ -182,7 +211,21 @@ class MessageFileStore(
                 }
                 val old = dirOf(conversationId)
                 if (old.exists()) runCatching { old.deleteRecursively() }
-                if (tmp.renameTo(old)) invalidateIndex(conversationId)
+                // rename 目标是 <id>/m，父目录 <id> 必须先存在（fork/新会话此前没人创建过它）
+                if (!tmp.renameTo(old)) {
+                    // FUSE/个别 fs 上目录 rename 失败时逐文件搬，保证数据不锁在 tmp 里
+                    if (!old.exists() && !old.mkdirs()) {
+                        Log.e(TAG, "writeAll: cannot create $old")
+                        return@withLock
+                    }
+                    var moved = true
+                    for (f in tmp.listFiles().orEmpty()) {
+                        if (!f.renameTo(File(old, f.name))) { Log.e(TAG, "writeAll: move failed: $f"); moved = false }
+                    }
+                    runCatching { tmp.delete() }
+                    if (!moved) return@withLock
+                }
+                invalidateIndex(conversationId)
             }
         }
 

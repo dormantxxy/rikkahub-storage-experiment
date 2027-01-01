@@ -520,8 +520,13 @@ class ConversationRepository(
             conversationDAO.update(conversationToConversationEntity(conversation))
         }
         if (!messageFileStore.syncWindow(id, startIndex, conversation.messageNodes, durable, fullRewrite)) {
-            // 结构变化（删除/重排）退回一消息一文件整份重写
-            messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
+            // 结构变化退回整份重写；仅在 fullRewrite（内存持有全量节点）时才允许：
+            // 窗口态的 messageNodes 只是切片，writeAll 会把切片当全量覆盖磁盘造成丢数据
+            if (fullRewrite) {
+                messageFileStore.writeAll(id, conversation.messageNodes, durable = durable)
+            } else {
+                Log.w(TAG, "updateConversationWindow: structure changed in window mode, skip until full flush")
+            }
         }
         if (durable) {
             if (fullRewrite) {

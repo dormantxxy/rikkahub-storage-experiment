@@ -134,8 +134,8 @@ object ApkTools {
                 val id = readU32(bytes, p + 8)
                 when (id) {
                     0x7109871a -> schemes.add("v2")
-                    0xf05368c0 -> schemes.add("v3")
-                    0x1b93ad61 -> schemes.add("v3.1")
+                    0xf05368c0.toInt() -> schemes.add("v3")
+                    0x1b93ad61.toInt() -> schemes.add("v3.1")
                 }
                 p += 8 + len
             }

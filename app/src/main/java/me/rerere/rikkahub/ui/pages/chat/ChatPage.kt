@@ -181,15 +181,24 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
 
     // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
+    val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
     // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
     LaunchedEffect(id, nodeId, messageId) {
         vm.chatListInitialized = false
         if (drawerState.isOpen) drawerState.close()
         softwareKeyboardController?.hide()
         if (nodeId != null) {
-            // prepareJumpToNode 挂起完成后正文已是全量且分支已切好，直接按返回的全量下标滚动
             val index = vm.prepareJumpToNode(nodeId, messageId)
-            if (index >= 0) chatListState.scrollToItem(index)
+            if (index >= 0) {
+                // 等 Compose 把全量列表真正排进 LazyColumn（totalItemsCount 超过 index），避免旧窗口下标越界被夹到别的消息
+                var frames = 0
+                while (chatListState.layoutInfo.totalItemsCount <= index && frames < 120) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    frames++
+                }
+                // 负偏移让目标消息落在透明标题栏和顶部渐隐区下面完整露出（而不是顶在 0 像素被遮住半截）
+                chatListState.scrollToItem(index, scrollOffset = jumpTopOffsetPx)
+            }
         } else {
             withTimeoutOrNull(3000) { while (vm.conversation.value.messageNodes.isEmpty()) delay(16) }
             val last = vm.conversation.value.messageNodes.lastIndex

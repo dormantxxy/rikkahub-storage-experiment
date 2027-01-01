@@ -1,4 +1,7 @@
-## 本次构建更新（实验分支 build13）
+## 本次构建更新（实验分支 build14）
+
+### 搜索精准定位增强
+- 修复点搜索结果「跳不到目标消息 / 停在别的消息 / 顶栏遮住半截」：原因为全量列表还没排到 LazyColumn 上就越界 `scrollToItem`（被夹到旧窗口最后一条），且 `scrollOffset=0` 会让消息顶在透明顶栏下方渐隐处。现在等待 LazyColumn 实际条目数覆盖目标下标（最多等 120 帧）后再滚，并留出 96dp 顶部偏移让整条目标消息完整露出。
 
 ### 修复
 - **搜索崩溃**：移除 FTS SQL 里的 `GROUP BY`（FTS5 的 `simple_snippet` 不支持聚合上下文，之前会抛异常崩溃），改为在 Kotlin 侧 `distinctBy { it.nodeId }` 去重，SQL 恢复原样。

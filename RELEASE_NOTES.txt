@@ -1,11 +1,10 @@
-## 本次构建更新（实验分支 build14）
+## 本次构建更新（实验分支 build15）
 
-### 逻辑层 100% 对齐 `sync-341` 原版源码
-- **彻底移除所有窗口切片与分页补丁**：删掉 `visibleStart`、`windowStart`、`hasOlder` / `loadOlder`、`ensureFullNodes` 等全部窗口逻辑（累计净删几百行补丁）。
-- **读取对齐原版**：会话初始化走原版 `conversationRepo.getConversationById` 全量读，`ConversationSession.messageNodes` 始终是完整全量列表（保留 128MB 对象缓存池，重复读取走内存秒开）。
-- **UI 与交互对齐原版**：`ChatList` 直接拿全量 `conversation.messageNodes` 交给 LazyColumn 虚拟化渲染（只组合可见几项，长对话不占多份 UI）；地图高亮、顶栏胶囊、多选分享、重新生成置顶全部天然处于同一全量坐标系，就是原版行为。
-- **定位对齐原版**：恢复原版 `LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty())` + `if (!vm.chatListInitialized && ...)` 只定位一次（有目标滚到目标并留出顶部栏间距，无目标 `requestScrollToItem` 到底）。
-- **落盘全量安全**：恢复 `ConversationStore.write` 走全量 `updateConversationFull`（增量只写有变化的节点文件、同步全量 FTS 索引），不再有任何「把窗口 10 条当全量落盘」的风险。
-
-### 存储层加速保留
-- 保留一消息一文件（`m/` 目录）与 128MB 对象缓存池、FTS `simple_snippet` 去 GROUP BY 修复、`koinViewModel(key = id.toString())` 防切会话复用旧 VM、抽屉自动收起。
+### 逻辑层 100% 对齐原版 + 移除 128MB 对象缓存池
+- **彻底移除所有窗口切片/分页补丁**：全量读、全量 `ConversationSession.messageNodes`、全量 `LazyColumn` UI，地图高亮、分享、搜索跳转、切会话定位全部回到 `sync-341` 原版源码行为。
+- **彻底移除 128MB `fullCache` 对象缓存池**：正文解析对象不再跨会话常驻文件存储层，完全交给原版 `ConversationSession` 生命周期管理（前台会话在内存，离开空闲自动回收），不再有缓存与磁盘不一致隐患，也不占用额外常驻内存。
+- **存储层保留干净的三件事**：
+  1. 一消息一文件（`m/` 目录）；
+  2. 增量写盘只重写内容变化的节点文件（`syncWindow`），流式输出落盘不整份重写；
+  3. 文件名列表索引（`List<File>`，几 KB）与分批并发读盘（`LOAD_BATCH_PARALLEL = 24`）——冷读会话仍然比单大分片快，且不常驻消息对象。
+- 保留搜索 `GROUP BY` 崩溃修复、`koinViewModel(key = id.toString())`、抽屉自动收起、跳转留顶部栏间距。

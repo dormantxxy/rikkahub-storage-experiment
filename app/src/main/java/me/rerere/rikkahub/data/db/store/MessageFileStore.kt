@@ -16,10 +16,6 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "MessageFileStore"
 
-/** 全量对象缓存预算：估算对象内存占用的硬顶（约 128MB，存的是解析好的 MessageNode，不是原始字节） */
-private const val CACHE_MAX_ESTIMATED_BYTES = 128L * 1024 * 1024
-/** 单会话准入上限：估算对象内存超过约 48MB（原始文件约 15MB）的超大会话不整份缓存，防止一个会话挤爆池子 */
-private const val CACHE_MAX_SINGLE_BYTES = 48L * 1024 * 1024
 /** 单次全量未命中时每批并发读文件数，避免一次开几百个协程抢 IO 与内存 */
 private const val LOAD_BATCH_PARALLEL = 24
 
@@ -37,70 +33,6 @@ class MessageFileStore(
     /** 每个会话的排序后消息文件索引；避免每次读都列 656 个文件并正则排序 */
     private val indexCache = HashMap<String, List<File>>()
 
-    /**
-     * 跨会话共享的全量消息对象缓存（挂在文件存储层，不受 ConversationSession 5 秒回收影响）。
-     * 存解析好的 List<MessageNode>，命中时 0 次读盘、0 次 JSON 解析。
-     * 所有写盘方法在写盘成功后才同步这里；进程被杀自动归零；低内存时可 clearAllCache()。
-     */
-    private data class CacheEntry(
-        val nodes: List<MessageNode>,
-        val filesRef: List<File>,
-        val estimatedBytes: Long,
-        var lastAccess: Long,
-    )
-
-    private val cacheLock = Any()
-    private val fullCache = HashMap<String, CacheEntry>()
-    @Volatile
-    private var cachedBytesTotal: Long = 0
-
-    /** 按文件字节总量乘 3.2 估算解析成对象后的内存占用（偏保守，防超预算；不额外序列化） */
-    private fun estimateFileBytesToMem(fileBytes: Long): Long = (fileBytes * 32 / 10) + 1024L
-
-    private fun removeCacheLocked(conversationId: String) {
-        fullCache.remove(conversationId)?.let { cachedBytesTotal -= it.estimatedBytes }
-        if (cachedBytesTotal < 0) cachedBytesTotal = 0
-    }
-
-    /** 写盘成功后按节点 id 在缓存列表中更新对应项；有对不上的 id 直接失效整条缓存，最稳妥 */
-    private fun updateCacheWindowLocked(conversationId: String, nodes: List<MessageNode>) {
-        val entry = fullCache[conversationId] ?: return
-        val pos = entry.nodes.withIndex().associate { (i, n) -> n.id to i }
-        if (!nodes.all { pos.containsKey(it.id) }) {
-            removeCacheLocked(conversationId)
-            return
-        }
-        val updated = entry.nodes.toMutableList()
-        nodes.forEach { updated[pos.getValue(it.id)] = it }
-        fullCache[conversationId] = entry.copy(nodes = updated, lastAccess = System.nanoTime())
-    }
-
-    private fun putCache(conversationId: String, nodes: List<MessageNode>, filesRef: List<File>, fileBytesTotal: Long) {
-        if (nodes.isEmpty()) return
-        val est = estimateFileBytesToMem(fileBytesTotal)
-        if (est > CACHE_MAX_SINGLE_BYTES || est > CACHE_MAX_ESTIMATED_BYTES) return
-        synchronized(cacheLock) {
-            removeCacheLocked(conversationId)
-            fullCache[conversationId] = CacheEntry(nodes = nodes, filesRef = filesRef, estimatedBytes = est, lastAccess = System.nanoTime())
-            cachedBytesTotal += est
-            trimCacheLocked()
-        }
-    }
-
-    private fun trimCacheLocked() {
-        while (cachedBytesTotal > CACHE_MAX_ESTIMATED_BYTES && fullCache.isNotEmpty()) {
-            val oldestKey = fullCache.entries.minByOrNull { it.value.lastAccess }?.key ?: break
-            removeCacheLocked(oldestKey)
-        }
-    }
-
-    /** 系统低内存（onTrimMemory）时释放全部正文对象缓存，不影响当前已加载会话继续使用 */
-    fun clearAllCache() {
-        synchronized(cacheLock) {
-            fullCache.clear()
-            cachedBytesTotal = 0
-        }
-    }
 
 
 
@@ -200,22 +132,8 @@ class MessageFileStore(
             readFilesParallel(files)
         }
 
-    /** 全量读（生成上下文/压缩/导出用）：先查 128MB 对象缓存池，未命中分批并发读盘并写回缓存 */
-    suspend fun loadAll(conversationId: String): List<MessageNode> =
-        withContext(Dispatchers.IO) {
-            val files = mutex.withLock { filesOf(conversationId) }
-            synchronized(cacheLock) {
-                val entry = fullCache[conversationId]
-                // filesRef 引用不变说明文件增删列表没变（覆盖写同 id 文件在 syncWindow 里已同步对象）
-                if (entry != null && (entry.filesRef === files || entry.filesRef == files)) {
-                    entry.lastAccess = System.nanoTime()
-                    return@withContext entry.nodes
-                }
-            }
-            val loaded = readFilesParallel(files)
-            putCache(conversationId, loaded, files, files.sumOf { it.length() })
-            loaded
-        }
+    /** 全量读：分批并发读盘解析（不常驻缓存池，由 ConversationSession 按引用计数持有当前会话） */
+    suspend fun loadAll(conversationId: String): List<MessageNode> = loadAllUncached(conversationId)
 
     /**
      * 根据 previous/current 的差异只重写变动的节点文件。
@@ -251,7 +169,6 @@ class MessageFileStore(
                 if (fullRewrite) {
                     filesOf(conversationId).forEach { runCatching { it.delete() } }
                     invalidateIndex(conversationId)
-                    synchronized(cacheLock) { removeCacheLocked(conversationId) }
                 }
                 return@withLock true
             }
@@ -291,7 +208,6 @@ class MessageFileStore(
                     }
             }
             if (indexDirty) invalidateIndex(conversationId)
-            synchronized(cacheLock) { updateCacheWindowLocked(conversationId, nodes) }
             true
         }
     }
@@ -326,8 +242,6 @@ class MessageFileStore(
                 }
                 if (old.exists()) runCatching { old.deleteRecursively() }
                 invalidateIndex(conversationId)
-                val savedFiles = filesOf(conversationId)
-                putCache(conversationId, nodes, savedFiles, savedFiles.sumOf { it.length() })
                 true
             }
         }
@@ -345,7 +259,6 @@ class MessageFileStore(
         mutex.withLock {
             runCatching { File(rootDir, conversationId).deleteRecursively() }
             invalidateIndex(conversationId)
-            synchronized(cacheLock) { removeCacheLocked(conversationId) }
         }
     }
 

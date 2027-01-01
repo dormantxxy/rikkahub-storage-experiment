@@ -184,7 +184,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
     val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
     // 首次定位完成前先隐藏列表内容（同会话转后台再回来不隐藏），杜绝先渲染顶部第一条再跳到底部的闪跳
-    var initialScrollReady by remember(id) { mutableStateOf(vm.chatListInitialized) }
     LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty()) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
@@ -197,7 +196,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
             }
             vm.chatListInitialized = true
             androidx.compose.runtime.withFrameNanos { }
-            initialScrollReady = true
         }
     }
     // 兜底：即使跳回同一 nodeId 参数未变，只要页面重新回到 RESUMED 且抽屉开着就收掉
@@ -493,7 +491,7 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                readyToShow = initialScrollReady,
+                readyToShow = vm.chatListInitialized,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,

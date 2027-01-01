@@ -53,6 +53,21 @@ object ApkTools {
 
     // ==================== 工具 1：apk_open ====================
 
+    /**
+     * 重活在后台线程跑并把线程优先级降到 BACKGROUND：APK 解析/签名是 CPU 密集长任务，
+     * 不降优先级会和主线程抢 CPU 导致 UI 掉帧卡顿。结束后恢复原优先级（IO 线程池会复用线程）。
+     */
+    private suspend fun <T> heavy(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        val tid = android.os.Process.myTid()
+        val old = android.os.Process.getThreadPriority(tid)
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        try {
+            block()
+        } finally {
+            runCatching { android.os.Process.setThreadPriority(tid, old) }
+        }
+    }
+
     private fun apkOpenTool(workDir: () -> String) = Tool(
         name = "apk_open",
         description = "打开 APK，返回包名、版本、签名方案、条目数、DEX/资源概况。path 为 APK 路径（相对工作区或绝对）。",
@@ -66,7 +81,7 @@ object ApkTools {
         },
         needsApproval = { false },
         execute = { args ->
-            withContext(Dispatchers.IO) {
+            heavy {
                 val out = runCatching {
                     val p = args.obj()?.get("path").text()
                         ?: return@runCatching "apk_open 缺少 path"
@@ -175,7 +190,7 @@ object ApkTools {
         },
         needsApproval = { false },
         execute = { args ->
-            withContext(Dispatchers.IO) {
+            heavy {
                 val out = runCatching {
                     val o = args.obj() ?: return@runCatching "参数必须是 JSON 对象"
                     val path = o["path"].text() ?: return@runCatching "缺少 path"
@@ -206,55 +221,72 @@ object ApkTools {
         val entries = ApkPackager.readEntries(f.absolutePath, wanted)
         return when (view) {
             "classes" -> {
+                // 流式两趟：不把 1.7 万个类名全部物化成列表再过滤
                 val prefix = o["prefix"].text().orEmpty()
                 val dexFilter = o["dex"].text()
-                val all = loadClassNames(entries, dexNamesAll, dexFilter).filter { prefix.isEmpty() || it.contains(prefix, ignoreCase = true) }
-                val page = all.drop(offset).take(limit)
+                var total = 0
+                val page = ArrayList<String>()
+                for (n in selectDex(dexNamesAll, dexFilter)) {
+                    val dex = cachedDex(n, entries) ?: continue
+                    for (d in dex.listDescriptors()) {
+                        if (prefix.isNotEmpty() && !d.contains(prefix, ignoreCase = true)) continue
+                        if (total >= offset && page.size < limit) page.add(d)
+                        total++
+                    }
+                }
                 buildString {
-                    appendLine("total=${all.size} returned=${page.size} offset=$offset limit=$limit")
+                    appendLine("total=$total returned=${page.size} offset=$offset limit=$limit")
                     page.forEach { appendLine(it) }
-                    if (offset + page.size < all.size) appendLine("next: offset=${offset + page.size}")
+                    if (offset + page.size < total) appendLine("next: offset=${offset + page.size}")
                 }.trimEnd()
             }
             "search" -> {
                 val q = o["query"].text() ?: return "search 需要 query"
-                val hits = ArrayList<String>()
+                // 流式：命中即计数/取页，不再堆积到 20000 条大列表
+                var total = 0
+                val page = ArrayList<String>()
+                fun hit(line: String) {
+                    if (total >= offset && page.size < limit) page.add(line)
+                    total++
+                }
                 val dexNames = selectDex(dexNamesAll, o["dex"].text())
-                for (n in dexNames) {
+                outer@ for (n in dexNames) {
                     val dex = cachedDex(n, entries) ?: continue
                     for (idx in 0 until dex.classDefsSize) {
                         val c = runCatching { dex.getClass(idx) }.getOrNull() ?: continue
-                        if (c.descriptor.contains(q, ignoreCase = true)) hits.add("$n 类 ${c.descriptor}")
+                        if (c.descriptor.contains(q, ignoreCase = true)) hit("$n 类 ${c.descriptor}")
                         for (m in c.directMethods + c.virtualMethods) {
                             val md = runCatching { dex.method(m.methodIdx) }.getOrNull() ?: continue
-                            if (md.name.contains(q, ignoreCase = true)) hits.add("$n 方法 ${c.descriptor}->${md.name}")
+                            if (md.name.contains(q, ignoreCase = true)) hit("$n 方法 ${c.descriptor}->${md.name}")
                         }
-                        if (hits.size > 20000) break
+                        if (total >= offset + limit) break@outer
                     }
                 }
-                val page = hits.drop(offset).take(limit)
                 buildString {
-                    appendLine("total=${hits.size} returned=${page.size} offset=$offset limit=$limit")
+                    appendLine("total=$total returned=${page.size} offset=$offset limit=$limit")
                     page.forEach { appendLine(it) }
-                    if (offset + page.size < hits.size) appendLine("next: offset=${offset + page.size}")
+                    if (offset + page.size < total) appendLine("next: offset=${offset + page.size}")
                 }.trimEnd()
             }
             "strings" -> {
+                // 流式两趟：先计数再取本页，避免把几十万条字符串全装进内存（原先会 OOM / 卡 UI）
                 val q = o["query"].text()
                 val dexNames = selectDex(dexNamesAll, o["dex"].text())
-                val all = ArrayList<String>()
+                var total = 0
+                val page = ArrayList<String>()
                 for (n in dexNames) {
                     val dex = cachedDex(n, entries) ?: continue
                     for (i in 0 until dex.stringIdsSize) {
                         val s = dex.str(i)
-                        if (q == null || s.contains(q, ignoreCase = true)) all.add(s)
+                        if (q != null && !s.contains(q, ignoreCase = true)) continue
+                        if (total >= offset && page.size < limit) page.add(s)
+                        total++
                     }
                 }
-                val page = all.drop(offset).take(limit)
                 buildString {
-                    appendLine("total=${all.size} returned=${page.size} offset=$offset limit=$limit")
+                    appendLine("total=$total returned=${page.size} offset=$offset limit=$limit")
                     page.forEach { appendLine(it) }
-                    if (offset + page.size < all.size) appendLine("next: offset=${offset + page.size}")
+                    if (offset + page.size < total) appendLine("next: offset=${offset + page.size}")
                 }.trimEnd()
             }
             "resources" -> {
@@ -301,15 +333,6 @@ object ApkTools {
     private fun selectDex(all: List<String>, dex: String?): List<String> =
         if (dex == null) all else all.filter { it == dex || it == "classes$dex.dex" || it == "classes${dex}.dex" }
 
-    private fun loadClassNames(entries: Map<String, ByteArray>, all: List<String>, dexFilter: String?): List<String> {
-        val out = ArrayList<String>()
-        for (n in selectDex(all, dexFilter)) {
-            val dex = cachedDex(n, entries) ?: continue
-            dex.listDescriptors().forEach { out.add(it) }
-        }
-        return out
-    }
-
     // ==================== DEX 解析缓存 ====================
     // 每次调用都重新解析 16917 个类的 DEX 是卡顿主因，按「路径+mtime+大小+条目名」缓存解析结果
     private val dexCache = LinkedHashMap<String, DexFile>()
@@ -343,7 +366,7 @@ object ApkTools {
         },
         needsApproval = { false },
         execute = { args ->
-            withContext(Dispatchers.IO) {
+            heavy {
                 val out = runCatching {
                     val o = args.obj() ?: return@runCatching "参数必须是 JSON 对象"
                     val path = o["path"].text() ?: return@runCatching "缺少 path"
@@ -375,14 +398,26 @@ object ApkTools {
                         }
                     } else return@runCatching "需要 class 或 prefix"
                     if (targets.isEmpty()) return@runCatching "找不到类：${cls ?: prefix}"
+                    // 限制单次输出总量：prefix 命中多个大类时拼出几十 MB 字符串会 OOM / 卡死 UI
+                    val cap = 256 * 1024
                     val sb = StringBuilder()
+                    var dropped = 0
                     for ((n, desc) in targets) {
+                        if (sb.length >= cap) { dropped++; continue }
                         val dex = cachedDex(n, entries) ?: continue
-                        val idx = (0 until dex.classDefsSize).firstOrNull { dex.type(dex.getClass(it).typeIdx) == desc } ?: continue
+                        val idx = dex.classIndexByDescriptor(desc)
+                        if (idx < 0) continue
                         val c = dex.getClass(idx)
+                        val smali = dex.classToSmali(c)
                         sb.appendLine("=== $desc ($n) ===")
-                        sb.appendLine(dex.classToSmali(c))
+                        if (sb.length + smali.length > cap) {
+                            sb.appendLine(smali.take(cap - sb.length))
+                            sb.appendLine("... (输出达到 ${cap / 1024}KB 上限，已截断；用 class 参数单独反汇编剩余类)")
+                            break
+                        }
+                        sb.appendLine(smali)
                     }
+                    if (dropped > 0) sb.appendLine("... 还有 $dropped 个类未输出（超出 ${cap / 1024}KB 上限）")
                     sb.toString().trimEnd()
                 }.getOrElse { "[apk_smali] ${it.javaClass.simpleName}: ${it.message.orEmpty().take(300)}" }
                 listOf(UIMessagePart.Text(out))
@@ -408,7 +443,7 @@ object ApkTools {
         },
         needsApproval = { false },
         execute = { args ->
-            withContext(Dispatchers.IO) {
+            heavy {
                 val out = runCatching {
                     val o = args.obj() ?: return@runCatching "参数必须是 JSON 对象"
                     val path = o["path"].text() ?: return@runCatching "缺少 path"

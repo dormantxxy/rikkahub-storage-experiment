@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -208,10 +210,10 @@ class ChatToolFactory(
         }
 
         val execute = tool.execute
-        return tool.copy(execute = { args -> truncateOutput(execute(args), sinkFor(args)) })
+        return tool.copy(execute = { args -> withContext(Dispatchers.IO) { truncateOutput(execute(args), sinkFor(args)) } })
     }
 
-    private fun truncateOutput(output: List<UIMessagePart>, sink: OutputSink): List<UIMessagePart> {
+    private suspend fun truncateOutput(output: List<UIMessagePart>, sink: OutputSink): List<UIMessagePart> {
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val totalChars = textParts.sumOf { it.text.length }
         if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output

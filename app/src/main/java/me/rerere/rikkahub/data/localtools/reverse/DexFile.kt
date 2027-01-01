@@ -209,7 +209,21 @@ class DexFile(val data: ByteArray) {
         val directMethods: List<Method>, val virtualMethods: List<Method>, val descriptor: String,
     )
 
-    fun listDescriptors(): List<String> = (0 until classDefsSize).map { type(i32(data, classDefsOff + it * 32)) }
+    // 描述符列表与 descriptor->classDef 索引都做懒缓存：每次都重扫 1.7 万个 classDef 会让 UI 卡顿
+    private val descriptorsCache: List<String> by lazy {
+        (0 until classDefsSize).map { type(i32(data, classDefsOff + it * 32)) }
+    }
+
+    private val descriptorIndexCache: Map<String, Int> by lazy {
+        val m = HashMap<String, Int>(classDefsSize * 2)
+        for (i in 0 until classDefsSize) m[descriptorsCache[i]] = i
+        m
+    }
+
+    fun listDescriptors(): List<String> = descriptorsCache
+
+    /** O(1) 按描述符取 classDef 下标，找不到返回 -1。 */
+    fun classIndexByDescriptor(desc: String): Int = descriptorIndexCache[desc] ?: -1
 
     private val klassCache = HashMap<Int, Klass>()
 

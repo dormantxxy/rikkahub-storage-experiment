@@ -197,6 +197,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
     val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
     val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
+    val onWindowExpandChange: (Int) -> Unit = { visibleStart = it }
     // 只在切会话 id（或深链目标）时定位一次：无跳转目标则落到底部；有 nodeId 则先收侧栏、全量就位后精确滚到目标。
     LaunchedEffect(id, nodeId, messageId) {
         vm.chatListInitialized = false
@@ -245,6 +246,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                 navController = navController,
                 vm = vm,
                 chatListState = chatListState,
+                visibleStart = visibleStart,
+                onVisibleStartChange = onWindowExpandChange,
                 assistant = assistant,
                 currentChatModel = currentChatModel,
                 bigScreen = isHomeTwoPane(),
@@ -277,6 +280,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    visibleStart = visibleStart,
+                    onVisibleStartChange = onWindowExpandChange,
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = true,
@@ -310,6 +315,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    visibleStart = visibleStart,
+                    onVisibleStartChange = onWindowExpandChange,
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = false,
@@ -341,12 +348,15 @@ private fun ChatPageContent(
     chatListState: LazyListState,
     assistant: Assistant,
     currentChatModel: Model?,
+    visibleStart: Int = 0,
+    onVisibleStartChange: (Int) -> Unit = {},
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
+    val previewTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { 96.dp.roundToPx() }
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
 
@@ -511,12 +521,13 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
+            val shownStart = (visibleStart - 10).coerceAtLeast(0)
             ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                onLoadOlder = { visibleStart = (effectiveStart - 10).coerceAtLeast(0) },
-                hasOlder = effectiveStart > 0,
+                onLoadOlder = { onVisibleStartChange(shownStart) },
+                hasOlder = visibleStart > 0,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
@@ -564,13 +575,13 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onEnterPreview = { visibleStart = 0 },
+                onEnterPreview = { onVisibleStartChange(0) },
                 onJumpToMessage = { index ->
                     previewMode = false
-                    visibleStart = 0
+                    onVisibleStartChange(0)
                     scope.launch {
                         androidx.compose.runtime.withFrameNanos { }
-                        chatListState.scrollToItem(index.coerceAtLeast(0), scrollOffset = jumpTopOffsetPx)
+                        chatListState.scrollToItem(index.coerceAtLeast(0), scrollOffset = -previewTopOffsetPx)
                     }
                 },
                 onToolApproval = { toolCallId, approved, reason ->

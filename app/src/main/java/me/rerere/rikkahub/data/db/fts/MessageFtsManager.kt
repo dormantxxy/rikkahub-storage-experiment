@@ -243,7 +243,6 @@ class MessageFtsManager(private val database: AppDatabase) {
             JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
             WHERE message_fts.text MATCH ?
             $assistantFilter
-            GROUP BY message_fts.node_id
             ORDER BY ${sort.orderBy}
             LIMIT 50
             """.trimIndent(),
@@ -264,7 +263,7 @@ class MessageFtsManager(private val database: AppDatabase) {
                 )
             }
         }
-        results
+        results.distinctBy { it.nodeId }
     }
 
     // simple 扩展生成的查询，带拼音展开和前缀匹配

@@ -1,7 +1,6 @@
 ## 本次构建更新（实验分支 build16）
 
-### 修复「滑到底部松手自动弹回本条用户消息头」
-- 根因：置顶锚点 `pinned` 用 `isScrollInProgress` 判断用户是否滚过，一旦惯性停止（`isScrollInProgress` 变 false）而锚点因回复增高被挤偏，每帧 `requestScrollToItem(index, offset)` 把你强拉回置顶的那条用户消息。
-- 修复：改为同时监听列表真实位置（`firstVisibleItemIndex` / `firstVisibleItemScrollOffset` 一旦偏离锚点且不是代码自动滚动 `selfScrolling`），立即解除 `pinned = false`，你上滑到哪里就停在哪里。
-- 底部跟随恢复原版写法（`lastIndex + 10` + `isAtBottom()` 判断 + 有置顶节点时不跟随）。
-- 同时包含上一版的：进会话首帧定位完成前 alpha 隐藏列表（不再先闪顶部第一条）、全量读/全量 UI、无 128MB 缓存池。
+### 修复「上滑离开置顶的用户消息后松手被拉回本条消息头」
+- **双重解钉**：手指一开始拖动（`DragInteraction.Start`）或锚点实际位置偏离预期超过 24px，立即解除 `pinned`，绝不把你拉回置顶的用户消息。
+- 底部跟随保持原版写法（`lastIndex + 10` + `isAtBottom()` + 无置顶节点时才跟随）。
+- 包含：首次定位完成前 alpha=0 遮罩（不再先闪顶部第一条再落底）、全量读/全量 UI、已移除 128MB 对象缓存池。

@@ -14,6 +14,22 @@ import java.util.zip.ZipOutputStream
  */
 object ApkPackager {
 
+    /** 统计已写字节数，用于 STORED 条目的 4 字节对齐计算（Android 安装强制要求）。 */
+    private class CountingStream(out: java.io.OutputStream) : java.io.FilterOutputStream(out) {
+        var count = 0L
+            private set
+
+        override fun write(b: Int) {
+            out.write(b)
+            count++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            count += len
+        }
+    }
+
     class BuildResult(val apkBytes: ByteArray, val entryCount: Int, val signedV1: Boolean, val signedV2: Boolean, val signedV3: Boolean = false, val scheme: ApkSigner.SignatureScheme? = null, val outSize: Long = apkBytes.size.toLong())
 
     /** 读取 ZIP 全部条目（保序） */
@@ -184,7 +200,7 @@ object ApkPackager {
 
         // 内存里已有完整字节的条目（用户替换的内容、arsc、V1 三件套）走这里。
         // STORED 必须带 crc/size，否则 ZipOutputStream 直接抛异常。
-        fun writeBytes(zos: ZipOutputStream, name: String, data: ByteArray) {
+        fun writeBytes(zos: ZipOutputStream, cs: CountingStream, name: String, data: ByteArray) {
             val entry = ZipEntry(name)
             val ext = name.substringAfterLast('.', "").lowercase()
             if (ext in storeExts) {
@@ -192,6 +208,24 @@ object ApkPackager {
                 entry.size = data.size.toLong()
                 entry.compressedSize = data.size.toLong()
                 entry.crc = CRC32().also { it.update(data) }.value
+                // Android 11+ 强制要求：STORED 的 resources.arsc 数据必须落在 4 字节边界上，
+                // 否则安装直接失败（"requires the resources.arsc ... aligned on a 4-byte boundary"）。
+                // 做法同 zipalign：在 local header 的 extra 字段里塞填充字节，把数据起点顶到对齐位。
+                val nameLen = name.toByteArray(Charsets.UTF_8).size
+                val base = cs.count + 30 + nameLen   // 30 = local file header 固定部分
+                val pad = ((4 - (base % 4).toInt()) % 4)
+                if (pad != 0) {
+                    // extra 字段最小 4 字节（id 2 + size 2），长度要满足 (base + extraLen) % 4 == 0
+                    var extraLen = pad
+                    while (extraLen < 4) extraLen += 4
+                    val extra = ByteArray(extraLen)
+                    extra[0] = 0x35.toByte()               // id 0xD935 = zipalign 用的 Android 扩展 id
+                    extra[1] = 0xD9.toByte()
+                    val sz = extraLen - 4
+                    extra[2] = (sz and 0xFF).toByte()
+                    extra[3] = ((sz shr 8) and 0xFF).toByte()
+                    entry.extra = extra
+                }
             } else {
                 entry.method = ZipEntry.DEFLATED
             }
@@ -202,7 +236,10 @@ object ApkPackager {
 
         try {
             ZipFile(srcApkPath).use { zf ->
-                ZipOutputStream(java.io.BufferedOutputStream(FileOutputStream(tmpZip), 1 shl 16)).use { zos ->
+                // 计数流必须在缓冲层之上（zos 正下方）：被缓冲挡住的话 cs.count 会滞后，
+                // 算出来的对齐偏移就是错的。顺序：zos -> cs -> Buffered -> File
+                val cs = CountingStream(java.io.BufferedOutputStream(FileOutputStream(tmpZip), 1 shl 16))
+                ZipOutputStream(cs).use { zos ->
                     // 原条目（保序），跳过 removed 与旧 META-INF 签名文件
                     val en = zf.entries()
                     val written = HashSet<String>()
@@ -215,13 +252,13 @@ object ApkPackager {
                         written.add(name)
                         val repl = replacements[name]
                         if (repl != null) {
-                            writeBytes(zos, name, repl)
+                            writeBytes(zos, cs, name, repl)
                             digests[name] = b64Sha256(repl)
                         } else {
                             val ext = name.substringAfterLast('.', "").lowercase()
                             if (ext in storeExts) {
                                 val bytes = zf.getInputStream(e).use { it.readBytes() }
-                                writeBytes(zos, name, bytes)
+                                writeBytes(zos, cs, name, bytes)
                                 digests[name] = b64Sha256(bytes)
                             } else {
                                 // 流式拷贝 + 边算摘要，条目内容不进堆
@@ -246,7 +283,7 @@ object ApkPackager {
                     // 新增条目
                     for ((name, data) in replacements) {
                         if (name in written) continue
-                        writeBytes(zos, name, data)
+                        writeBytes(zos, cs, name, data)
                         digests[name] = b64Sha256(data)
                         entryCount++
                     }
@@ -254,7 +291,7 @@ object ApkPackager {
                     if (signer != null && scheme.v1) {
                         val v1 = ApkSigner.v1FilesFromDigests(digests, signer, scheme)
                         for ((name, data) in v1) {
-                            writeBytes(zos, name, data)
+                            writeBytes(zos, cs, name, data)
                             entryCount++
                         }
                     }

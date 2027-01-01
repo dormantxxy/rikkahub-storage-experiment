@@ -88,8 +88,19 @@ object DexRebuilder {
             }
             override fun methodProtoIdx(p: List<String>, r: String): Int { protoSet.add(PKey(r, p)); typeTree.add(r); p.forEach { typeTree.add(it) }; return 0 }
         }
-        for ((_, m) in mods) {
-            for (mm in m.pc.methods) SmaliAssembler.assembleMethod(mm, mm.accessFlags and 0x08 != 0, collectPool)
+        for ((kDesc, m) in mods) {
+            // 类自身的描述符必须进类型池：新增类时它不在原池里，不补就会报「池里没有的类型」
+            typeTree.add(DexFile.toDescriptor(m.pc.descriptor.ifEmpty { kDesc }))
+            for (mm in m.pc.methods) {
+                // 类自己定义的方法/字段也要进池：新增类时它们不在原池里，
+                // 只靠 smali 里的 invoke-* 引用才会被收集，定义本身不会触发
+                val owner = DexFile.toDescriptor(m.pc.descriptor.ifEmpty { kDesc })
+                collectPool.methodIdx(owner, mm.name, mm.params, mm.returnType)
+                SmaliAssembler.assembleMethod(mm, mm.accessFlags and 0x08 != 0, collectPool)
+            }
+            for (f in m.pc.staticFields + m.pc.instanceFields) {
+                collectPool.fieldIdx(DexFile.toDescriptor(m.pc.descriptor.ifEmpty { kDesc }), f.name, f.type)
+            }
             m.pc.superDescriptor?.let { typeTree.add(DexFile.toDescriptor(it)) }
             m.pc.interfaces.forEach { typeTree.add(DexFile.toDescriptor(it)) }
             m.pc.staticFields.forEach { typeTree.add(it.type) }
@@ -98,6 +109,10 @@ object DexRebuilder {
         }
         fun shorty(p: PKey) = shortyDesc(p.ret) + p.params.joinToString("") { shortyDesc(it) }
         for (p in protoSet) strTree.add(shorty(p))
+        // 类型描述符本身也必须在字符串池里（DEX 规范要求 type_id 指向 string_id）。
+        // 原 DEX 的描述符本来就在池里，所以之前没暴露；新增类时描述符不在池里，
+        // 会导致 tIdx 排序时 sIdx 取 0、新类被排到第 0 位，class_def 写坏。
+        for (t in typeTree) strTree.add(t)
 
         val strings = strTree.toList()
         val sIdx = HashMap<String, Int>(); strings.forEachIndexed { i, s -> sIdx[s] = i }
@@ -110,12 +125,15 @@ object DexRebuilder {
         val methods = methodSet.toList().sortedWith(compareBy<MKey> { tIdx[it.o] ?: 0 }.thenBy { sIdx[it.n] ?: 0 }.thenBy { pIdx[PKey(it.r, it.p).key()] ?: 0 })
         val mIdx = HashMap<String, Int>(); methods.forEachIndexed { i, m -> mIdx["${m.o}|${m.n}|${m.r}|${m.p.joinToString(",")}"] = i }
 
+        // 报错带上「正在处理哪个类」，模型才能定位是哪段 smali 引用了不存在的符号
+        var currentClass: String? = null
+        fun ctx(): String = currentClass?.let { "（类 $it）" } ?: ""
         val pool = object : SmaliAssembler.Pool {
-            override fun stringIdx(s: String) = sIdx[s] ?: error("missing string: $s")
-            override fun typeIdx(d: String) = tIdx[d] ?: error("missing type: $d")
-            override fun fieldIdx(o: String, n: String, t: String) = fIdx["$o|$n|$t"] ?: error("missing field: $o->$n:$t")
-            override fun methodIdx(o: String, n: String, p: List<String>, r: String) = mIdx["$o|$n|$r|${p.joinToString(",")}"] ?: error("missing method: $o->$n($p)$r")
-            override fun methodProtoIdx(p: List<String>, r: String) = pIdx[PKey(r, p).key()] ?: error("missing proto")
+            override fun stringIdx(s: String) = sIdx[s] ?: error("smali 引用了池里没有的字符串：\"$s\"${ctx()}")
+            override fun typeIdx(d: String) = tIdx[d] ?: error("smali 引用了池里没有的类型：$d${ctx()}")
+            override fun fieldIdx(o: String, n: String, t: String) = fIdx["$o|$n|$t"] ?: error("smali 引用了池里没有的字段：$o->$n:$t${ctx()}")
+            override fun methodIdx(o: String, n: String, p: List<String>, r: String) = mIdx["$o|$n|$r|${p.joinToString(",")}"] ?: error("smali 引用了池里没有的方法：$o->$n(${p.joinToString("")})$r${ctx()}")
+            override fun methodProtoIdx(p: List<String>, r: String) = pIdx[PKey(r, p).key()] ?: error("smali 引用了池里没有的原型：(${p.joinToString("")})$r${ctx()}")
         }
 
         fun mapS(i: Int) = sIdx[dex.str(i)] ?: 0
@@ -275,7 +293,11 @@ object DexRebuilder {
                 p += info?.width ?: 1
             }
             w.u16(regs); w.u16(insSz); w.u16(outsSz); w.u16(triesSz)
-            w.u32(0); w.u32(insnsSz)
+            // debug_info_off 写 0（丢弃调试信息）。
+            // 试过重映射：自检（33035 条全过、连续解析也对）都通过，但 ART 仍报
+            // "Bad index for debug_info_item parameter_name"，根因未定位，先保持 0 保证能装能跑。
+            w.u32(0)
+            w.u32(insnsSz)
             for (v in u) w.u16(v)
             if (insnsSz % 2 != 0 && triesSz > 0) w.u16(0)
             if (triesSz > 0) {
@@ -298,9 +320,16 @@ object DexRebuilder {
                     }
                     if (s <= 0) { val ad = DexFile.uleb(orig, q); q = ad.second; body.uleb(ad.first) }
                 }
+                // handler_off 是相对 handler 数据区起点的偏移，且已包含 uleb(handler_size) 那 1~5 字节；
+                // relMap 的 key 是「相对 handler 数据区起点、不含 uleb」的偏移（第一个 handler 的 key 是 0）。
+                // 所以查表要减掉 uleb 长度，否则查不到全落到默认值，所有 try 的 handler 都指向第一个
+                // → ART 校验报 "expected to be within a catch-all for an instruction where a monitor is held"。
+                val hdrBytes = ulebByteCount(lc.first)
                 for (t in 0 until triesSz) {
                     val tp = triesBase + t * 8
-                    w.u32(i32(orig, tp)); w.u16(u16(orig, tp + 4)); w.u16((ulebByteCount(lc.first) + (relMap[u16(orig, tp + 6)] ?: 0)))
+                    val origHandlerOff = u16(orig, tp + 6)
+                    val rel = relMap[origHandlerOff - hdrBytes] ?: 0
+                    w.u32(i32(orig, tp)); w.u16(u16(orig, tp + 4)); w.u16(hdrBytes + rel)
                 }
                 w.uleb(lc.first); w.bytes(body.toByteArray())
             }
@@ -318,6 +347,7 @@ object DexRebuilder {
 
         for (desc in sortedClasses) {
             val mi = mods[desc]
+            currentClass = desc
             if (mi != null) {
                 val pc = mi.pc
                 val clsFlags = pc.classFlags
@@ -523,7 +553,11 @@ object DexRebuilder {
         }
         for (i in 0 until nClass) {
             val desc = sortedClasses[i]
-            val m = metas[desc] ?: continue
+            val m = metas[desc] ?: run {
+                // 改动的类必须有 ClsMeta，否则 class_def 会写出全 0（装上去才崩，很难定位）
+                if (desc in mods.keys) throw IllegalStateException("改动的类 $desc 没有生成 ClsMeta")
+                continue
+            }
             val o = classDefsOff + i * 32
             put32(out, o, m.typeIdx); put32(out, o + 4, m.flags); put32(out, o + 8, m.superIdx)
             put32(out, o + 12, R(m.ifRef)); put32(out, o + 16, m.srcIdx)
@@ -535,7 +569,41 @@ object DexRebuilder {
         System.arraycopy(sha1, 0, finalBytes, 12, 20)
         val ad = Adler32(); ad.update(finalBytes, 12, finalBytes.size - 12)
         put32(finalBytes, 8, ad.value.toInt())
+        // 自检：重编出的 dex 必须能被重新解析，且类数/方法数/字段数不变（新增类除外）。
+        // 不做这一步的话，坏 dex 会一路打包到 APK，装上去才崩，很难定位。
+        verifyRebuilt(finalBytes, nClass, nMethod, nField, dex, mods.keys)
         return finalBytes
+    }
+
+    /** 重编结果自检：dex 头合法、能解析、池表规模自洽。任何一项不过直接抛异常，不让坏 dex 流出去。 */
+    private fun verifyRebuilt(
+        bytes: ByteArray,
+        nClass: Int, nMethod: Int, nField: Int,
+        orig: DexFile, modified: Set<String>,
+    ) {
+        if (bytes.size < 112) throw IllegalStateException("重编 dex 太小（${bytes.size} bytes）")
+        if (String(bytes, 0, 4) != "dex\n") throw IllegalStateException("重编 dex magic 不对：${String(bytes, 0, 4)}")
+        val d = try {
+            DexFile(bytes)
+        } catch (e: Exception) {
+            throw IllegalStateException("重编 dex 无法解析：${e.message}", e)
+        }
+        if (d.classDefsSize != nClass) throw IllegalStateException("类数不符：写 $nClass 读 ${d.classDefsSize}")
+        if (d.methodIdsSize != nMethod) throw IllegalStateException("方法数不符：写 $nMethod 读 ${d.methodIdsSize}")
+        if (d.fieldIdsSize != nField) throw IllegalStateException("字段数不符：写 $nField 读 ${d.fieldIdsSize}")
+        if (d.classDefsSize < orig.classDefsSize) {
+            throw IllegalStateException("重编后类数变少：${orig.classDefsSize} -> ${d.classDefsSize}")
+        }
+        // 校验和自检
+        val ad = Adler32(); ad.update(bytes, 12, bytes.size - 12)
+        val stored = i32(bytes, 8)
+        if (stored != ad.value.toInt()) throw IllegalStateException("Adler32 校验和不符（存 $stored 算 ${ad.value.toInt()}）")
+        // 每个改动过的类必须能在新 dex 里找到（新增类也一样）
+        for (desc in modified) {
+            if (d.classIndexByDescriptor(desc) < 0) {
+                throw IllegalStateException("改动的类在新 dex 里找不到：$desc（总类数 ${d.classDefsSize}）")
+            }
+        }
     }
 
     private fun remapIdxByOp(op: Int, old: Int, s: (Int) -> Int, t: (Int) -> Int, f: (Int) -> Int, m: (Int) -> Int): Int = when {

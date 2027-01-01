@@ -174,7 +174,7 @@ object ApkTools {
 
     private fun apkInspectTool(workDir: () -> String) = Tool(
         name = "apk_inspect",
-        description = "查看 APK 内部：view=classes 列类名（支持 prefix 过滤、limit/offset 无状态分页）；view=search 搜类/方法；view=strings 列 DEX 字符串；view=resources 列资源；view=manifest 输出可读 AndroidManifest；view=entry 读单个 ZIP 条目。返回带 total/returned/offset。",
+        description = "查看 APK 内部：view=classes 列类名（prefix 过滤、limit/offset 分页）；view=search 搜类/方法；view=strings 列 DEX 字符串；view=resources 列资源；view=manifest 输出可读 AndroidManifest；view=entry 读单条目（大文件只读开头）。返回 total/returned/offset。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -417,14 +417,14 @@ object ApkTools {
 
     private fun apkSmaliTool(workDir: () -> String) = Tool(
         name = "apk_smali",
-        description = "反汇编指定类为 Smali 文本。class 为类描述符（如 me/rerere/rikkahub/MainActivity 或 Lme/...;），可用 prefix 一次看多个类。输出超 32KB 会自动落盘到 .tool_outputs/。",
+        description = "反汇编指定类为 Smali 文本。class 用斜杠形式（me/rerere/rikkahub/MainActivity）或描述符（Lme/...;），可用 prefix 一次看多个类。输出首行是 === 类描述符 (dex名) ===，整段可原样回填到 apk_build 的 smali_edits（首行会被自动忽略）。输出超 32KB 自动落盘到 .tool_outputs/。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
                     putStr("path", "APK 文件路径（相对工作区或绝对）")
                     putStr("class", "类名或描述符，如 me/rerere/rikkahub/MainActivity 或 Lme/...;")
                     putStr("prefix", "类名前缀过滤 / 类名前缀批量反汇编")
-                    putInt("limit", "返回条数，默认 100，最大 500")
+                    putInt("limit", "prefix 命中多个类时最多反汇编几个，默认 3，最大 50")
                 },
                 required = listOf("path"),
             )
@@ -495,7 +495,7 @@ object ApkTools {
 
     private fun apkBuildTool(context: android.content.Context, workDir: () -> String) = Tool(
         name = "apk_build",
-        description = "重建 APK：按 edits 替换/删除条目（edits 为 JSON 数组，元素 {name, content} 替换、{name, delete:true} 删除；content 为文本，binary 用 content_base64），再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
+        description = "重建 APK：edits 替换/删除条目（JSON 数组，{name,content} 替换、{name,delete:true} 删除、{name,content_base64} 二进制）；smali_edits 改 dex 里的类代码（JSON 对象 {类描述符: smali 全文}，先用 apk_smali 拿 smali 改完回填）；再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -503,6 +503,8 @@ object ApkTools {
                     putStr("out", "输出 APK 路径")
                     putStr("edits", "JSON 数组字符串：[{name,content}] 替换、[{name,delete:true}] 删除、{name,content_base64} 二进制")
                     putEnum("scheme", listOf("v1", "v2", "v3", "v1+v2", "v1+v3", "v2+v3", "v1+v2+v3"), "签名方案，默认 v1+v2+v3")
+                    putStr("smali_edits", "JSON 对象字符串 {类描述符: smali 全文}，改 dex 里的类代码（如 Lme/foo/Bar;）。先用 apk_smali 拿 smali，改完回填。类不存在时按新增类处理")
+                    putStr("dex", "新增类放到哪个 dex（如 2 或 classes2.dex），缺省放第一个 dex")
                 },
                 required = listOf("path", "out"),
             )
@@ -537,10 +539,75 @@ object ApkTools {
                                 replacements[name] = java.util.Base64.getDecoder().decode(b64)
                             } else {
                                 val content = e["content"].text() ?: continue
-                                replacements[name] = if (name == "AndroidManifest.xml") Axmler.encode(content) else content.toByteArray(Charsets.UTF_8)
+                                replacements[name] = if (name == "AndroidManifest.xml") {
+                                    // 必须把原 manifest 的属性 resourceId 表带回去，
+                                    // 否则所有 android: 属性 id 为 0，装包报 No value supplied for <android:name>
+                                    val orig = ApkPackager.readEntry(src.absolutePath, "AndroidManifest.xml")
+                                    val meta = if (orig != null) runCatching { Axmler.extractAttrMeta(orig) }.getOrDefault(emptyMap()) else emptyMap()
+                                    val resIds = meta.mapValues { it.value.resId }
+                                    val attrTypes = meta.mapValues { it.value.type }
+                                    Axmler.encode(content, resIds, attrTypes)
+                                } else content.toByteArray(Charsets.UTF_8)
                             }
                         }
                     }
+                    // smali_edits：{类描述符: smali 全文}，走 DexRebuilder 重编 dex 后作为替换条目
+                    val smaliRaw = o["smali_edits"].text()
+                    if (!smaliRaw.isNullOrBlank()) {
+                        val obj = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(smaliRaw).jsonObject }.getOrNull()
+                            ?: return@runCatching "smali_edits 必须是 JSON 对象 {类描述符: smali 全文}"
+                        if (obj.isNotEmpty()) {
+                            val dexNames = ApkPackager.listEntryNames(src.absolutePath)
+                                .filter { it.matches(Regex("classes\\d*\\.dex")) }
+                                .sorted()
+                            // 按 dex 分组：每个类在哪个 dex 里
+                            val byDex = LinkedHashMap<String, LinkedHashMap<String, String>>()
+                            val notFound = ArrayList<String>()
+                            val dexCache = HashMap<String, DexFile>()
+                            // 类不在任何 dex 里时视为「新增类」，落到第一个 dex（DexRebuilder 支持新增）。
+                            // 只有显式指定了 dex 才按那个 dex 走。
+                            val dexParam = o["dex"].text()
+                            val newClassDex = if (dexParam == null) {
+                                dexNames.firstOrNull()   // 没指定就放第一个 dex
+                            } else {
+                                dexNames.firstOrNull { it == dexParam || it == "classes$dexParam.dex" || it == "classes${dexParam}.dex" }
+                                    ?: return@runCatching "dex 参数无效：$dexParam（APK 里有 ${dexNames.joinToString(", ")}）"
+                            }
+                            for ((cls, v) in obj) {
+                                val text = v.text() ?: continue
+                                val desc = if (cls.startsWith("L")) cls else "L$cls;"
+                                var hit: String? = null
+                                for (n in dexNames) {
+                                    val dex = dexCache.getOrPut(n) {
+                                        runCatching { DexFile(ApkPackager.readEntry(src.absolutePath, n)!!) }.getOrNull()
+                                            ?: return@getOrPut DexFile(ByteArray(0))
+                                    }
+                                    if (dex.classIndexByDescriptor(desc) >= 0) { hit = n; break }
+                                }
+                                if (hit == null) {
+                                    if (newClassDex == null) notFound.add(cls)
+                                    else byDex.getOrPut(newClassDex) { LinkedHashMap() }[desc] = text
+                                } else {
+                                    byDex.getOrPut(hit) { LinkedHashMap() }[desc] = text
+                                }
+                            }
+                            if (notFound.isNotEmpty()) {
+                                return@runCatching "这个 APK 里没有任何 classes*.dex 条目，无法改类代码：${notFound.joinToString(", ")}"
+                            }
+                            val conflict = byDex.keys.filter { it in replacements }
+                            if (conflict.isNotEmpty()) {
+                                return@runCatching "edits 与 smali_edits 冲突：${conflict.joinToString(", ")} 同时出现在两边。" +
+                                    "两者都改 dex 时，edits 会先被替换掉再被 smali_edits 覆盖，请只保留一种"
+                            }
+                            for ((dexName, mods) in byDex) {
+                                val origBytes = ApkPackager.readEntry(src.absolutePath, dexName)
+                                    ?: return@runCatching "读不到 $dexName"
+                                val rebuilt = DexRebuilder.rebuild(origBytes, mods)
+                                replacements[dexName] = rebuilt
+                            }
+                        }
+                    }
+
                     val schemeText = o["scheme"].text() ?: "v1+v2+v3"
                     val scheme = ApkSigner.SignatureScheme.parse(schemeText)
 

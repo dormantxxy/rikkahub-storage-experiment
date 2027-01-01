@@ -136,12 +136,19 @@ object Axmler {
                         val aNs = u32(axml, ao)
                         val aName = u32(axml, ao + 4)
                         val aRaw = u32(axml, ao + 8)
-                        val aType = axml[ao + 12].toInt() and 0xFF
+                        val aType = axml[ao + 15].toInt() and 0xFF
                         val aData = u32(axml, ao + 16)
                         val attrNameStr = pool?.get(aName) ?: "?"
                         val nsUriAttr = if (aNs != 0xFFFFFFFF.toInt()) pool?.get(aNs) else null
+                        // 属性名必须带命名空间前缀（android:name 而不是 name）。
+                        // 否则 encode() 解析时拿不到 ns，重新编码后属性丢了 resourceId，
+                        // 装包会报 "No value supplied for <android:name>"。
+                        val pfx = if (nsUriAttr == null) null
+                            else nsStack.lastOrNull { it.second == nsUriAttr }?.first
+                                ?: if (nsUriAttr == "http://schemas.android.com/apk/res/android") "android" else null
+                        val fullAttrName = if (pfx != null) "$pfx:$attrNameStr" else attrNameStr
                         val valueText = formatValue(aType, aData, aRaw, pool, resMap)
-                        sb.append(" ").append(attrNameStr).append("=\"").append(esc(valueText)).append("\"")
+                        sb.append(" ").append(fullAttrName).append("=\"").append(esc(valueText)).append("\"")
                     }
                     sb.append(">\n")
                     elemStack.add(name)
@@ -203,7 +210,81 @@ object Axmler {
     class Attr(val nsUri: String?, val name: String, val value: String, val resourceId: Int = 0)
 
     /** 把解码出来的文本 XML 重新编码为二进制 AXML（保留资源 ID 映射） */
-    fun encode(xmlText: String, resIds: Map<String, Int> = emptyMap()): ByteArray {
+    /**
+     * 从原始 AXML 抓出「属性名 -> resourceId」映射。
+     *
+     * 为什么必须有：AXML 里 android:name / android:exported 这类属性是靠 resourceId 被系统识别的
+     * （resMap chunk 按属性出现顺序存 id）。encode() 的 resIds 传空的话所有属性 resourceId 都是 0，
+     * resMap chunk 干脆不写，安装时报 "No value supplied for <android:name>"。
+     * 所以改 manifest 文本再编码时，必须把原文件的这张表带回去。
+     */
+    /** 属性的元信息：resourceId 与原始 Res_value 类型。 */
+    data class AttrMeta(val resId: Int, val type: Int)
+
+    fun extractResIds(axml: ByteArray): Map<String, Int> = extractAttrMeta(axml).mapValues { it.value.resId }
+
+    /**
+     * 抓「属性名 -> (resourceId, 原始类型)」。
+     *
+     * 为什么类型也要带回来：decode 把 TYPE_INT_DEC 也输出成 "0x25"（和 HEX 长得一样），
+     * encode 只能按 0x 前缀猜成 HEX。类型一变，系统解析就变味了
+     * （实测 platformBuildVersionCode 从 DEC 变 HEX 后装包报 "Requires development platform 0x25"）。
+     */
+    fun extractAttrMeta(axml: ByteArray): Map<String, AttrMeta> {
+        // 第一趟：拿到 resMap（按属性出现顺序的 resourceId 数组）
+        var resMap = IntArray(0)
+        var p = u16(axml, 2)
+        while (p + 8 <= axml.size) {
+            val type = u16(axml, p)
+            val hdrSize = u16(axml, p + 2)
+            val chunkSize = u32(axml, p + 4)
+            if (chunkSize < 8) break
+            if (type == CHUNK_RESOURCE_MAP) {
+                val n = (chunkSize - hdrSize) / 4
+                resMap = IntArray(n) { u32(axml, p + hdrSize + it * 4) }
+                break
+            }
+            p += chunkSize
+        }
+        if (resMap.isEmpty()) return emptyMap()
+
+        // 第二趟：按属性出现顺序把 resMap 的下标对回属性名，同时记下原始类型
+        val out = HashMap<String, AttrMeta>()
+        var pool: StringPool? = null
+        p = u16(axml, 2)
+        while (p + 8 <= axml.size) {
+            val type = u16(axml, p)
+            val hdrSize = u16(axml, p + 2)
+            val chunkSize = u32(axml, p + 4)
+            if (chunkSize < 8) break
+            when (type) {
+                CHUNK_STRING_POOL -> pool = readStringPool(axml, p)
+                CHUNK_START_ELEM -> {
+                    val attrStart = u16(axml, p + hdrSize + 8)
+                    val attrSize = u16(axml, p + hdrSize + 10)
+                    val attrCount = u16(axml, p + hdrSize + 12)
+                    val attrBase = p + hdrSize + attrStart
+                    for (i in 0 until attrCount) {
+                        val ao = attrBase + i * attrSize
+                        val aName = u32(axml, ao + 4)
+                        val aType = axml[ao + 15].toInt() and 0xFF
+                        val nm = pool?.get(aName) ?: continue
+                        // resMap 按字符串池索引映射：resMap[aNameIdx] = 该属性的 resourceId
+                        // （实测核对原文件：versionCode nameIdx=18 ↔ resMap[18]=0x0101021b 完全吻合）。
+                        // 注意：pool[148]=platformBuildVersionCode 的 resMap[148]=0（超出 41 长度），
+                        // 说明它本来就没有 resourceId —— 不能给它补 id，补了系统就解析错，
+                        // 装包报 "Requires development platform 0x25"。
+                        val id = resMap.getOrNull(aName) ?: 0
+                        if (id != 0) out.putIfAbsent(nm, AttrMeta(id, aType))
+                    }
+                }
+            }
+            p += chunkSize
+        }
+        return out
+    }
+
+    fun encode(xmlText: String, resIds: Map<String, Int> = emptyMap(), attrTypes: Map<String, Int> = emptyMap()): ByteArray {
         // 解析成事件流
         val events = ArrayList<Any>()
         val stringPool = LinkedHashSet<String>()
@@ -284,7 +365,22 @@ object Axmler {
             }
         }
 
-        // 第一遍：收集所有字符串与资源 ID
+        // 第一遍：收集所有字符串与资源 ID。
+        // 关键顺序：aapt 会把「带 resourceId 的属性名」放在字符串池最前面，
+        // 因为 resMap chunk 是「按字符串池索引」映射的（resMap[i] = pool[i] 的 resourceId）。
+        // 顺序不对 → resMap 全错位 → 系统读到错属性，装包报 "Requires development platform 0x25"。
+        // 实测核对（原文件 pool[0..40]）：theme=0x01010000, label=0x01010001, icon=0x01010002,
+        // name=0x01010003, permission=0x01010006 ... 完全是按 resourceId 升序排列的。
+        val withResId = ArrayList<String>()
+        for (ev in events) {
+            if (ev !is StartElem) continue
+            for (a in ev.attrs) {
+                if ((a.resourceId != 0 || resIds[a.name] != null) && a.name !in withResId) withResId.add(a.name)
+            }
+        }
+        // 按 resourceId 升序排，和 aapt 一致
+        withResId.sortBy { resIds[it] ?: 0x7FFFFFFF }
+        for (nm in withResId) pool(nm)
         for ((pfx, uri) in nsDeclared) { pool(pfx); pool(uri) }
         for (ev in events) when (ev) {
             is StartElem -> {
@@ -292,7 +388,15 @@ object Axmler {
                 for (a in ev.attrs) {
                     pool(a.name)
                     if (a.nsUri != null) pool(a.nsUri)
-                    pool(a.value)
+                    // 只有真的按字符串编码的值才进池。整数/布尔值原文件是不进池的，
+                    // 全塞进去会让池里多出 "0x25" 这类条目，池索引与 resMap 错位。
+                    // 非字符串类型的值不进池（引用 0x7f..、布尔 true/false、整数都不进）。
+                    // 判断依据看值本身：原文件里这些值本来就不在池里。
+                    val v = a.value.trim()
+                    val isStringVal = !(v == "true" || v == "false" || v == "TRUE" || v == "FALSE" ||
+                        v.startsWith("0x") || v.startsWith("0X") || v.startsWith("?") || v.startsWith("#") ||
+                        v.startsWith("@") || (v.toDoubleOrNull() != null && (v.contains('.') || v.startsWith("-"))))
+                    if (isStringVal) pool(a.value)
                 }
             }
             is EndElem -> pool(ev.name)
@@ -301,9 +405,6 @@ object Axmler {
         // android 命名空间 uri 一定要在池里
         val androidNs = "http://schemas.android.com/apk/res/android"
         if (nsDeclared.containsValue(androidNs) || events.any { it is StartElem && it.attrs.any { a -> a.nsUri == androidNs } }) pool(androidNs)
-
-        // 资源 ID 映射表（按属性名查）
-        val resMapIds = ArrayList<Int>()
 
         // 构建 chunk 字节
         val out = ByteArrayOutputStream()
@@ -348,11 +449,12 @@ object Axmler {
                     bw32(nsIdx)
                     bw32(poolMap[a.name] ?: 0)
                     // 值
-                    val (type, data, rawIdx) = encodeAttrValue(a.value, poolList, poolMap)
+                    // 原文件有这个属性的类型就照原样编（INT_DEC 别变成 INT_HEX），否则按值猜
+                    val forcedType = attrTypes[a.name]
+                    val (type, data, rawIdx) = encodeAttrValue(a.value, poolList, poolMap, forcedType)
                     bw32(rawIdx)
                     bw16(8); bw8(0); bw8(type)
                     bw32(data)
-                    if (a.resourceId != 0) resMapIds.add(a.resourceId) else resMapIds.add(resIds[a.name] ?: 0)
                 }
             }
             is EndElem -> {
@@ -370,14 +472,24 @@ object Axmler {
         }
         for ((pfx, uri) in nsDeclared) writeEndNs(pfx, uri)
 
-        // 资源 ID 映射 chunk
+        // 资源 ID 映射 chunk。
+        // 规则（实测核对过）：resMap 按「属性名首次出现顺序」排列，
+        // 长度只覆盖到最后一个有 resourceId 的属性为止（原文件 44 个去重属性 / 41 个 id）。
+        // 写成字符串池索引或者按每次出现都塞一个，都会让 id 错位 →
+        // 系统读到错误属性，装包报 "Requires development platform 0x25"。
+        val resMapIds = IntArray(poolList.size)
+        for (idx in poolList.indices) {
+            resMapIds[idx] = resIds[poolList[idx]] ?: 0
+        }
+        var resMapLen = resMapIds.size
+        while (resMapLen > 0 && resMapIds[resMapLen - 1] == 0) resMapLen--
         val resMapChunk = ByteArrayOutputStream()
-        if (resMapIds.any { it != 0 }) {
+        if (resMapLen > 0) {
             fun rm8(v: Int) { resMapChunk.write(v and 0xFF) }
             fun rm16(v: Int) { rm8(v); rm8(v ushr 8) }
             fun rm32(v: Int) { rm16(v and 0xFFFF); rm16((v ushr 16) and 0xFFFF) }
-            rm16(CHUNK_RESOURCE_MAP); rm16(8); rm32(8 + resMapIds.size * 4)
-            for (id in resMapIds) rm32(id)
+            rm16(CHUNK_RESOURCE_MAP); rm16(8); rm32(8 + resMapLen * 4)
+            for (i in 0 until resMapLen) rm32(resMapIds[i])
         }
 
         // 总装
@@ -391,8 +503,27 @@ object Axmler {
         return out.toByteArray()
     }
 
-    private fun encodeAttrValue(v: String, poolList: List<String>, poolMap: Map<String, Int>): Triple<Int, Int, Int> {
+    private fun encodeAttrValue(v: String, poolList: List<String>, poolMap: Map<String, Int>, forcedType: Int? = null): Triple<Int, Int, Int> {
         val t = v.trim()
+        // 有原始类型就以它为准：decode 把 INT_DEC 也写成 "0x25"，不指定的话会被猜成 INT_HEX
+        if (forcedType != null) {
+            when (forcedType) {
+                TYPE_INT_DEC -> {
+                    val u = if (t.startsWith("0x") || t.startsWith("0X")) t.substring(2).toULongOrNull(16)?.toInt()
+                        else t.toIntOrNull()
+                    if (u != null) return Triple(TYPE_INT_DEC, u, -1)
+                }
+                TYPE_INT_HEX -> {
+                    val u = if (t.startsWith("0x") || t.startsWith("0X")) t.substring(2).toULongOrNull(16)?.toInt()
+                        else t.toIntOrNull()
+                    if (u != null) return Triple(TYPE_INT_HEX, u, -1)
+                }
+                TYPE_INT_BOOLEAN -> {
+                    if (t == "true") return Triple(TYPE_INT_BOOLEAN, -1, -1)
+                    if (t == "false") return Triple(TYPE_INT_BOOLEAN, 0, -1)
+                }
+            }
+        }
         return when {
             t.isEmpty() -> Triple(TYPE_NULL, 0, -1)
             t == "true" -> Triple(TYPE_INT_BOOLEAN, -1, -1)

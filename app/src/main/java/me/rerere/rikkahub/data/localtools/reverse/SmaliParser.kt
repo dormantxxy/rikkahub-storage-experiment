@@ -64,7 +64,12 @@ object SmaliAssembler {
     }
 
     fun parseClass(smali: String): ParsedClass {
-        val lines = smali.lines()
+        // apk_smali 的输出首行是 "=== L...; (classes.dex) ==="，末尾可能有 "... (输出达到 NKB 上限，已截断...)"。
+        // 直接回填时这些行会混进来，这里统一过滤掉，免得模型还要手动删。
+        val lines = smali.lines().filterNot {
+            val t = it.trim()
+            t.startsWith("===") || t.startsWith("... (") || t.startsWith("... 还有")
+        }
         var clsFlags = 0
         var clsDesc = ""
         var superDesc: String? = null
@@ -74,6 +79,7 @@ object SmaliAssembler {
         val iFields = ArrayList<ParsedField>()
         val methods = ArrayList<ParsedMethod>()
 
+        var methodOpen = false   // .method 是否已开但还没遇到 .end method
         var i = 0
         while (i < lines.size) {
             val raw = lines[i]
@@ -131,6 +137,7 @@ object SmaliAssembler {
                     if (name == "<init>") flags = flags or 0x10000
                     val body = ArrayList<String>()
                     var regs: Int? = null
+                    methodOpen = true
                     i++
                     while (i < lines.size && !lines[i].trim().startsWith(".end method")) {
                         val l = lines[i].trim()
@@ -140,11 +147,16 @@ object SmaliAssembler {
                         }
                         i++
                     }
+                    if (i < lines.size) methodOpen = false   // 正常遇到 .end method
                     methods.add(ParsedMethod(flags, name, params, ret, regs, body))
                 }
             }
             i++
         }
+        // 校验：没有 .class 描述符、或 .method/.end method 不配对，都算解析失败，直接抛出来
+        // （原来静默产出空/半个类，打包后装上去才崩，很难定位）
+        if (clsDesc.isEmpty()) throw IllegalArgumentException("smali 缺少 .class 行（需要一个 .class public ... Lxxx; 声明）")
+        if (methodOpen) throw IllegalArgumentException("smali 里 .method 没有配对的 .end method（${clsDesc}）")
         return ParsedClass(clsFlags, clsDesc, superDesc, ifaces, srcFile, sFields, iFields, methods)
     }
 

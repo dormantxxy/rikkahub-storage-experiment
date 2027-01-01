@@ -409,9 +409,10 @@ object ApkTools {
                     val schemeText = o["scheme"].text() ?: "v1+v2+v3"
                     val scheme = ApkSigner.SignatureScheme.parse(schemeText)
 
-                    // 读取内置签名密钥
-                    val ksBytes = context.assets.open("apk_signer.p12").use { it.readBytes() }
-                    val signer = ApkSigner.loadKeyStore(ksBytes, "android", "androiddebugkey", "android")
+                    // 读取内置签名密钥（裸 DER，见 ApkSigner.loadDerKey 注释）
+                    val keyDer = context.assets.open("apk_signer_key.der").use { it.readBytes() }
+                    val certDer = context.assets.open("apk_signer_cert.der").use { it.readBytes() }
+                    val signer = ApkSigner.loadDerKey(keyDer, certDer)
 
                     val result = ApkPackager.buildSignedApk(
                         srcApkPath = src.absolutePath,

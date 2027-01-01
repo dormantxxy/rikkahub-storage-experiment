@@ -44,14 +44,22 @@ object ApkSigner {
 
     class SignerInfo(val privateKey: PrivateKey, val certChain: List<X509Certificate>, val name: String)
 
-    /** 从 PKCS12/JKS 密钥库加载签名密钥 */
-    fun loadKeyStore(ksBytes: ByteArray, storePass: String, alias: String? = null, keyPass: String = storePass): SignerInfo {
-        val ks = KeyStore.getInstance("PKCS12")
-        ks.load(ksBytes.inputStream(), storePass.toCharArray())
-        val a = alias ?: ks.aliases().asSequence().firstOrNull() ?: throw IllegalStateException("密钥库中没有别名")
-        val key = ks.getKey(a, keyPass.toCharArray()) as PrivateKey
-        val chain = ks.getCertificateChain(a).map { it as X509Certificate }
-        return SignerInfo(key, chain, a)
+    /**
+     * 直接加载 PKCS#8 DER 私钥 + X.509 DER 证书。
+     * Android 的 PKCS12 KeyStore 由 BC 提供，取出的私钥是 BC 内部 PKCS12Key，
+     * JCA 的 Signature 实现不认（InvalidKeyException: No installed provider supports this key），
+     * 所以内置密钥改用裸 DER，绕开 KeyStore。
+     */
+    fun loadDerKey(privateKeyDer: ByteArray, certDer: ByteArray, name: String = "androiddebugkey"): SignerInfo {
+        val spec = java.security.spec.PKCS8EncodedKeySpec(privateKeyDer)
+        val key = try {
+            java.security.KeyFactory.getInstance("RSA").generatePrivate(spec)
+        } catch (e: Exception) {
+            java.security.KeyFactory.getInstance("RSA", "BC").generatePrivate(spec)
+        }
+        val cert = java.security.cert.CertificateFactory.getInstance("X.509")
+            .generateCertificate(certDer.inputStream()) as X509Certificate
+        return SignerInfo(key, listOf(cert), name)
     }
 
     // ==================== V1（JAR）签名 ====================

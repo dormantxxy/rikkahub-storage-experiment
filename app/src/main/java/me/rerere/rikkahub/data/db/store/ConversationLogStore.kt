@@ -465,6 +465,8 @@ class ConversationLogStore(
                     ?.let { allFiles.addAll(it) }
                 java.io.File(dir, "m").listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
                     ?.let { allFiles.addAll(it) }
+                java.io.File(dir, "data.jsonl").takeIf { it.isFile }
+                    ?.let { allFiles.add(it) }
             }
             allFiles.forEach { file ->
                 val parentDir = file.parentFile

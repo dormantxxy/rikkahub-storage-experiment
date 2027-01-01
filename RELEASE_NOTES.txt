@@ -1,11 +1,10 @@
-## 本次构建更新（实验分支 build17）
+## 本次构建更新（实验分支 build18）
 
-### 聊天页滚动相关代码 100% 逐字还原 `sync-341` 原版源码
-- 以下 5 个文件**直接用 `sync-341` 原版源码原文件覆盖**（无任何自改滚动代码）：
-  - `ChatScrollAnchor.kt`（置顶锚点原逻辑，不做任何自定义解钉）
-  - `ChatList.kt`（原版底部跟随与列表渲染）
-  - `ChatListPreview.kt`（原版对话地图）
-  - `ChatVM.kt`
-  - `ChatPage.kt`（唯一差异仅一行 `koinViewModel(key = id.toString())`，防止切会话时复用上一个会话的 `chatListInitialized=true` 而不执行原版落底定位）
-- `RouteActivity.kt` 去掉给原版 `ChatPage` 多传的 `messageId` 参数，恢复原版函数签名调用。
-- 存储层保留：一消息一文件增量写盘、无 128MB 对象缓存池、全量读由 `ConversationSession` 持有。
+### 聊天页 UI 100% 原版 + 存储升级为「单文件顺序块（data.jsonl）+ mmap 偏移索引」
+- **UI/滚动 0 改动**：`ChatPage`、`ChatList`、`ChatScrollAnchor`、`ChatListPreview`、`ChatVM` 保持与 `sync-341` 原版源码逐字一致（`ChatPage` 仅多一行 `koinViewModel(key = id.toString())` 保证切会话独立定位）。
+- **存储替换 `MessageFileStore` 内部实现（对外接口签名完全不变）**：
+  - 每个会话只有 `<id>/data.jsonl`（每行一条节点 JSON，顺序追加）+ `<id>/index.json`（有序 id 与 `(offset,length)` 索引）。
+  - **读全量**：一次 mmap 映射 `data.jsonl`，按索引偏移直接读内存切片解析，不再打开几百个小文件；索引缺失时自动扫 `data.jsonl` 重建。
+  - **写变更**：按 id 和内容比对，未变化的节点直接复用旧偏移（0 字节写入），只把**变化的节点字节追加**到文件末尾，再原子替换索引文件——即使上层传 `fullRewrite=true` 也只做增量追加。
+  - **自动迁移与压缩**：旧 `<id>/m/*.jsonl` 首次读取自动迁移并清理旧目录；垃圾空洞字节超过 25% 且文件超 4MB 时自动原子压缩。
+  - **备份与附件引用兼容**：数据文件后缀仍为 `.jsonl`，备份打包与 `hasFileReference` 原样兼容（附件引用索引补扫 `<id>/data.jsonl`）。

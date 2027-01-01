@@ -50,9 +50,9 @@ class MessageFileStore(
             put("entries", buildJsonArray {
                 for (i in ids.indices) {
                     add(buildJsonArray {
-                        add(ids[i])
-                        add(offsets[i])
-                        add(lengths[i])
+                        add(kotlinx.serialization.json.JsonPrimitive(ids[i]))
+                        add(kotlinx.serialization.json.JsonPrimitive(offsets[i]))
+                        add(kotlinx.serialization.json.JsonPrimitive(lengths[i]))
                     })
                 }
             })
@@ -523,11 +523,12 @@ class MessageFileStore(
             }
         }
 
-    suspend fun deleteConversation(conversationId: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteConversation(conversationId: String): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
             runCatching { convDir(conversationId).deleteRecursively() }
             indexCache.remove(conversationId)
         }
+        Unit
     }
 
     suspend fun countNodes(): Int = withContext(Dispatchers.IO) {

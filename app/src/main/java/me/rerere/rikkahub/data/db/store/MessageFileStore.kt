@@ -59,7 +59,7 @@ class MessageFileStore(
         }.toString()
     }
 
-    private val indexCache = HashMap<String, Index>()
+    private val indexCache = java.util.concurrent.ConcurrentHashMap<String, Index>()
 
     private fun convDir(conversationId: String): File = File(rootDir, conversationId)
     private fun dataFile(conversationId: String): File = File(convDir(conversationId), "data.jsonl")
@@ -207,6 +207,8 @@ class MessageFileStore(
     fun count(conversationId: String): Int = indexCache[conversationId]?.ids?.size ?: (getIndex(conversationId)?.ids?.size ?: 0)
 
     fun hasConversation(conversationId: String): Boolean {
+        val df = dataFile(conversationId)
+        if (df.isFile && df.length() > 0L) return true
         if (count(conversationId) > 0) return true
         // 检查是否有旧 m/ 目录（延迟到首次 loadAll 时迁移，hasConversation 按 m/ 是否存在判断以兼容 repository 迁移分支）
         val dir = convDir(conversationId)
@@ -238,7 +240,11 @@ class MessageFileStore(
 
     /** 调用方须持 mutex */
     private fun loadAllInternal(conversationId: String): List<MessageNode> {
-        val idx = getIndex(conversationId)
+        var idx = getIndex(conversationId)
+        if (idx == null && dataFile(conversationId).isFile) {
+            // index.json 不存在（例如从备份恢复只带回 data.jsonl）：直接按行扫建索引
+            return scanDataFileAndRebuildIndex(conversationId)
+        }
         if (idx != null) {
             val nodes = readAllMapped(conversationId, idx)
             if (nodes.size == idx.ids.size) return nodes

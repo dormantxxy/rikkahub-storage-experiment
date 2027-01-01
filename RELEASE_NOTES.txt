@@ -1,6 +1,7 @@
-## 本次构建更新（实验分支 build15）
+## 本次构建更新（实验分支 build16）
 
-### 修复两个视觉/滚动问题
-1. **进会话不再先闪顶部第一条再跳到底部**：`chatListState` 初始下标直接给 `100_000`（第一帧布局就在底部），定位用同步 `scrollToItem` 当帧完成，首次定位完成前列表内容用 alpha=0 遮罩（地图展开时自动不受影响）。
-2. **模型流式输出时上滑不再被拽回原位**：根因是原版置顶锚点用 `listState.isScrollInProgress` 判断是否「用户自己滚动」（惯性停下或某些手势不触发它导致 `pinned` 一直为 true，后续每帧把位置 `requestScrollToItem` 拉回锚点）。改为监听列表真实位置：只要上滑离开锚点位置超过 24px 立即解除 `pinned`，其余置顶/跟随逻辑完全保持原版不变。
-3. 上一版已含：移除 128MB 对象缓存池与所有窗口切片，全量读/全量内存/全量 UI 对齐原版。
+### 修复「滑到底部松手自动弹回本条用户消息头」
+- 根因：置顶锚点 `pinned` 用 `isScrollInProgress` 判断用户是否滚过，一旦惯性停止（`isScrollInProgress` 变 false）而锚点因回复增高被挤偏，每帧 `requestScrollToItem(index, offset)` 把你强拉回置顶的那条用户消息。
+- 修复：改为同时监听列表真实位置（`firstVisibleItemIndex` / `firstVisibleItemScrollOffset` 一旦偏离锚点且不是代码自动滚动 `selfScrolling`），立即解除 `pinned = false`，你上滑到哪里就停在哪里。
+- 底部跟随恢复原版写法（`lastIndex + 10` + `isAtBottom()` 判断 + 有置顶节点时不跟随）。
+- 同时包含上一版的：进会话首帧定位完成前 alpha 隐藏列表（不再先闪顶部第一条）、全量读/全量 UI、无 128MB 缓存池。

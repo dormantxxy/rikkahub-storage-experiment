@@ -1,6 +1,11 @@
-## 本次构建更新（实验分支 build16）
+## 本次构建更新（实验分支 build17）
 
-### 修复「上滑离开置顶的用户消息后松手被拉回本条消息头」
-- **双重解钉**：手指一开始拖动（`DragInteraction.Start`）或锚点实际位置偏离预期超过 24px，立即解除 `pinned`，绝不把你拉回置顶的用户消息。
-- 底部跟随保持原版写法（`lastIndex + 10` + `isAtBottom()` + 无置顶节点时才跟随）。
-- 包含：首次定位完成前 alpha=0 遮罩（不再先闪顶部第一条再落底）、全量读/全量 UI、已移除 128MB 对象缓存池。
+### 聊天页滚动相关代码 100% 逐字还原 `sync-341` 原版源码
+- 以下 5 个文件**直接用 `sync-341` 原版源码原文件覆盖**（无任何自改滚动代码）：
+  - `ChatScrollAnchor.kt`（置顶锚点原逻辑，不做任何自定义解钉）
+  - `ChatList.kt`（原版底部跟随与列表渲染）
+  - `ChatListPreview.kt`（原版对话地图）
+  - `ChatVM.kt`
+  - `ChatPage.kt`（唯一差异仅一行 `koinViewModel(key = id.toString())`，防止切会话时复用上一个会话的 `chatListInitialized=true` 而不执行原版落底定位）
+- `RouteActivity.kt` 去掉给原版 `ChatPage` 多传的 `messageId` 参数，恢复原版函数签名调用。
+- 存储层保留：一消息一文件增量写盘、无 128MB 对象缓存池、全量读由 `ConversationSession` 持有。

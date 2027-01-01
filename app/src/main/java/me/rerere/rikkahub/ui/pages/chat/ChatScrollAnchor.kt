@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.pages.chat
 
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
@@ -21,7 +20,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import kotlin.uuid.Uuid
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.data.model.MessageNode
@@ -142,14 +140,10 @@ internal fun ChatScrollAnchorState.rememberLastNodeMinHeight(
 
     LaunchedEffect(nodes) { onMessagesChanged(nodes) }
 
-    // 用户手动一拖动或锚点位置偏离超过 24px 就立即解除钉住，绝不把用户拉回置顶的用户消息
+    // 用户自己滚动（拖动、跳转按钮、音量键）后就不再把锚点按回顶部
     LaunchedEffect(listState) {
-        launch { listState.interactionSource.interactions.collect { if (it is DragInteraction.Start && !selfScrolling) pinned = false } }
-        snapshotFlow { Triple(listState.layoutInfo, anchorIndex, anchorOffset()) }.collect { (info, aIdx, off) ->
-            if (!selfScrolling && !scrollPending && pinned && aIdx >= 0) {
-                val item = info.visibleItemsInfo.firstOrNull { it.index == aIdx }
-                if (item != null && kotlin.math.abs(item.offset - (-off)) > 24) pinned = false
-            }
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling && !selfScrolling) pinned = false
         }
     }
 

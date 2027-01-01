@@ -122,8 +122,8 @@ private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
             lastIndex = group.last().index,
             user = user,
             reply = replies.lastOrNull(),
-            userText = user?.let { PreviewTextCache.get(it) }.orEmpty(),
-            replyText = replies.map { PreviewTextCache.get(it) }.filter { it.isNotEmpty() }.joinToString(" "),
+            userText = user?.toPreviewText().orEmpty(),
+            replyText = replies.map { it.toPreviewText() }.filter { it.isNotEmpty() }.joinToString(" "),
             replyParts = replies.flatMap { it.parts },
             favorite = group.any { it.value.isFavorite },
             checkpoint = user?.isContextCheckpoint == true,
@@ -148,7 +148,8 @@ internal fun ChatListPreview(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val query = searchQuery.trim()
 
-    // 进入地图前正文已补齐全量（见 ChatPage），此处直接用 conversation.messageNodes 保持原版下标逻辑
+    // 长对话里逐条做正则清洗很慢，放到后台算；没算完时为 null。
+    // 生成中节点每个 chunk 都在变，conflate 掉中间状态，只算最新的
     val nodes by rememberUpdatedState(conversation.messageNodes)
     val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null) {
         snapshotFlow { nodes }
@@ -167,8 +168,10 @@ internal fun ChatListPreview(
         settings.providers.flatMap { it.models }.associateBy { it.id }
     }
 
-    // 原版高亮判断（直接读实时 firstVisibleItemIndex：进入地图补齐全量后下标自动校正为全量下标）
-    val currentIndex = chatListState.firstVisibleItemIndex
+    // 打开时的阅读位置；概览期间聊天列表不动，记一次就够
+    val currentIndex = remember { chatListState.firstVisibleItemIndex }
+    // listState 由外部持有（顶栏胶囊要读它），每次打开都重新定位：停在当前轮的前一轮，让上面露出一点上下文。
+    // 要等卡片算出来、列表里有内容之后才能滚
     val loaded = loadedRounds != null
     LaunchedEffect(loaded) {
         if (!loaded) return@LaunchedEffect
@@ -221,15 +224,12 @@ internal fun ChatListPreview(
             }
 
             items(items = filtered, key = { it.id }) { round ->
-                // 点击跳转：按节点 id 重新定位下标（重放、删节点后位置会变，不能存旧下标）。
-                // 节点已经不在了就什么也不做，不能传 -1 下去
-                val jumpTo = { onJumpToMessage(round.firstIndex) }
                 if (round.checkpoint) {
                     PreviewCheckpointCard(
                         round = round,
                         query = query,
                         isCurrent = currentIndex in round.firstIndex..round.lastIndex,
-                        onClick = jumpTo,
+                        onClick = { onJumpToMessage(round.firstIndex) },
                         modifier = Modifier.animateItem(),
                     )
                     return@items
@@ -241,7 +241,7 @@ internal fun ChatListPreview(
                     assistant = assistant,
                     model = reply?.let { it.modelId?.let(modelById::get) ?: it.snapshotModel() },
                     isCurrent = currentIndex in round.firstIndex..round.lastIndex,
-                    onClick = jumpTo,
+                    onClick = { onJumpToMessage(round.firstIndex) },
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -599,42 +599,13 @@ private val QuoteRegex = Regex("(?m)^\\s{0,3}>\\s?")
 private val EmphasisRegex = Regex("\\*\\*|__|~~")
 private val WhitespaceRegex = Regex("\\s+")
 
-/** 把纯文本里对概览没用的 Markdown 标记去掉，空白压成单个空格。 */
-private fun cleanPreviewText(raw: String): String = raw
+private fun UIMessage.toPreviewText(): String = toText()
     .replace(CodeFenceRegex, " ")
     .replace(HeadingRegex, "")
     .replace(QuoteRegex, "")
     .replace(EmphasisRegex, "")
     .replace(WhitespaceRegex, " ")
     .trim()
-
-/**
- * 清洗后的文本缓存。
- *
- * cleanPreviewText 跑五遗正则，一条几百字的回复就是毫秒级开销；长对话一次两百多条。
- * 生成时每个 chunk 都变，但只有正在写的那一条真的变了，其余都能直接用上次的结果。
- *
- * 缓存必须能识别内容真的变了：流式更新时同一条消息的 id 不变而 parts 在变。
- * 这里用「id + 原始文本」做 key，不用哈希——哈希碰撞会直接返回过期内容，
- * 而原始文本已经在手上（toText() 只是拼字符串，不做正则）。
- */
-private object PreviewTextCache {
-    private const val MAX_ENTRIES = 4096
-
-    // LinkedHashMap accessOrder 开启：满了淘汰最久未用的 1/4，不再每次满了把整个缓存清空造成长对话重算抖动
-    private val cache = object : LinkedHashMap<String, String>(1024, 0.75f, true) {}
-
-    @Synchronized
-    fun get(message: UIMessage): String {
-        val raw = message.toText()
-        val key = message.id.toString() + '\u0000' + raw
-        cache[key]?.let { return it }
-        val text = cleanPreviewText(raw)
-        if (cache.size >= MAX_ENTRIES) cache.keys.take(MAX_ENTRIES / 4).forEach(cache::remove)
-        cache[key] = text
-        return text
-    }
-}
 
 /**
  * 截取包含搜索词的片段：匹配词前保留一小段上下文，保证三行内能看到匹配位置。

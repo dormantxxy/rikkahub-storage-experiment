@@ -401,7 +401,6 @@ class RouteActivity : ComponentActivity() {
                                     text = key.text,
                                     files = key.files.map { it.toUri() },
                                     nodeId = key.nodeId?.let { Uuid.parse(it) },
-                                    messageId = key.messageId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                                     assistantId = key.assistantId?.let { Uuid.parse(it) },
                                 )
                             }

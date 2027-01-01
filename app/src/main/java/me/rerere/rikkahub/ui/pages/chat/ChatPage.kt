@@ -80,8 +80,6 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.model.Assistant
-import androidx.lifecycle.compose.LifecycleResumeEffect
-import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
@@ -110,7 +108,7 @@ import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
 @Composable
-fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, messageId: Uuid? = null, assistantId: Uuid? = null) {
+fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, assistantId: Uuid? = null) {
     val vm: ChatVM = koinViewModel(
         key = id.toString(),
         parameters = {
@@ -138,8 +136,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
     }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    // 抽屉动画期间不让会话状态变化触发 ChatPage 整层重组、把 drawerContent 全量重算
-    val drawerCurrent = androidx.compose.runtime.rememberUpdatedState(conversation)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
@@ -180,32 +176,20 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
         vm.applyIncomingContent(files, text?.base64Decode())
     }
 
-    // 初始滚动下标给超大值：LazyColumn 第一帧布局就天然落在列表底部，无需等高度量完再异步跳，杜绝闪第一帧或停第 0 条
-    val chatListState = remember(id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 100_000) }
-    val jumpTopOffsetPx = with(androidx.compose.ui.platform.LocalDensity.current) { -96.dp.roundToPx() }
-    // 首次定位完成前先隐藏列表内容（同会话转后台再回来不隐藏），杜绝先渲染顶部第一条再跳到底部的闪跳
-    LaunchedEffect(id, nodeId, messageId, conversation.messageNodes.isNotEmpty()) {
+    val chatListState = rememberLazyListState()
+    LaunchedEffect(nodeId, conversation.messageNodes.size) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId != null) {
-                val index = vm.prepareJumpToNode(nodeId, messageId)
-                val target = if (index >= 0) index else conversation.messageNodes.indexOfFirst { it.id == nodeId }
-                if (target >= 0) chatListState.scrollToItem(target, scrollOffset = jumpTopOffsetPx)
+                val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
+                if (index >= 0) {
+                    chatListState.scrollToItem(index)
+                }
             } else {
-                // 同步当帧滚到末尾（lastIndex 即最后一条节点，其下空位由列表底部 padding 提供），不等二次 measure
-                chatListState.scrollToItem(conversation.messageNodes.lastIndex)
+                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
             }
             vm.chatListInitialized = true
-            androidx.compose.runtime.withFrameNanos { }
         }
     }
-    // 兜底：即使跳回同一 nodeId 参数未变，只要页面重新回到 RESUMED 且抽屉开着就收掉
-    LifecycleResumeEffect(Unit) {
-        if (drawerState.isOpen) scope.launch { drawerState.close() }
-        onPauseOrDispose { }
-    }
-
-    // 上滑前插 10 条会改变后续项 index；记住当前首个可见消息的 id，
-    // 前插更早消息时，LazyColumn 凭稳定 key（node.id）原生保持首个可见项位置不跳动。
 
     when {
         // IM 模式下聊天页是从 Home 推进来的二级页面，不带抽屉；宽屏时它在首页右侧，不需要返回按钮
@@ -236,7 +220,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
-                        current = drawerCurrent.value,
+                        current = conversation,
                         vm = vm,
                         settings = setting
                     )
@@ -269,7 +253,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, me
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
-                        current = drawerCurrent.value,
+                        current = conversation,
                         vm = vm,
                         settings = setting
                     )
@@ -491,7 +475,6 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                readyToShow = vm.chatListInitialized,
                 previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
@@ -541,7 +524,9 @@ private fun ChatPageContent(
                 },
                 onJumpToMessage = { index ->
                     previewMode = false
-                    scope.launch { chatListState.requestScrollToItem(index) }
+                    scope.launch {
+                        chatListState.requestScrollToItem(index)
+                    }
                 },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)

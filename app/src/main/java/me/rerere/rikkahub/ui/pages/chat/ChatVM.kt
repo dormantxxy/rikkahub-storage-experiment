@@ -83,15 +83,6 @@ class ChatVM(
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
-    // 预取窗口在 ChatPage 显示层切片完成（数据在内存全量中），这里恒 false 不再触发磁盘分页
-
-    /** 打开对话地图：把正文会话补齐为全量（128MB 缓存加速），高亮下标即可用源码原逻辑 */
-
-    /** 搜索/收藏跳转：加载全量（优先走 128MB 缓存）并切到命中分支，返回目标节点下标（-1 表示不存在） */
-    suspend fun prepareJumpToNode(nodeId: kotlin.uuid.Uuid, messageId: kotlin.uuid.Uuid? = null): Int =
-        chatService.prepareJumpToNode(_conversationId, nodeId, messageId)
-
-
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()

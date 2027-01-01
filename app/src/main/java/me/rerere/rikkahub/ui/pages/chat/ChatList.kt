@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -33,7 +32,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -59,7 +57,6 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
-import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Conversation
@@ -83,7 +80,6 @@ fun ChatList(
     conversation: Conversation,
     state: LazyListState,
     previewListState: LazyListState,
-    readyToShow: Boolean = true,
     selectionState: ChatSelectionState,
     scrollAnchor: ChatScrollAnchorState,
     loading: Boolean,
@@ -111,7 +107,6 @@ fun ChatList(
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
-    // 无论点菜单还是手势左滑进入地图，展开过程中（progress > 0 且非纯返回）提前补齐正文为全量，保证高亮坐标一致
     val scope = rememberCoroutineScope()
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val currentOnPreviewModeChange by rememberUpdatedState(onPreviewModeChange)
@@ -126,7 +121,6 @@ fun ChatList(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = if (readyToShow || previewProgress.value > 0.05f) 1f else 0f }
             .clipToBounds()
             .previewSwipeGesture(
                 progress = previewProgress,
@@ -319,12 +313,11 @@ private fun ChatListNormal(
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
 
-
     Box(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        // 停在底部时跟随输出（只在生成进行中跟随，防止初始定位阶段被这个 effect 往回拉）
+        // 停在底部时跟随输出；有置顶的用户消息时回复在它下面展开，不跟随
         LaunchedEffect(state) {
             snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
                 if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null) {
@@ -362,16 +355,9 @@ private fun ChatListNormal(
                     .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
                     .hazeSource(state = hazeState),
             ) {
-            // 预取加载更早消息移到 LazyColumn 外部监听（见 ChatListNormal 外层 LaunchedEffect），
-            // 这里不放占位 item，保证 LazyColumn 下标与 conversation.messageNodes 下标 1:1 对齐。
-
             itemsIndexed(
                 items = conversation.messageNodes,
                 key = { index, item -> item.id },
-                contentType = { _, item ->
-                    // 区分含工具调用的节点与纯文本节点，让 LazyColumn 在两类间各自复用组合
-                    if (item.messages.any { m -> m.parts.any { it is UIMessagePart.Tool } }) "tool" else "text"
-                },
             ) { index, node ->
                 Column(
                     modifier = if (index == lastMessageIndex) Modifier.chatAnchorMinHeight(lastNodeMinHeight) else Modifier,

@@ -264,13 +264,17 @@ object ApkTools {
                             val md = runCatching { dex.method(mi) }.getOrNull() ?: continue
                             if (md.name.contains(q, ignoreCase = true)) hit("$n 方法 $desc->${md.name}")
                         }
-                        if (total >= offset + limit) break@outer
+                        // 这里提前 break 是为了不扫完全部 1.7 万个类，但 total 会变成下限值。
+                        // 原来的 next 判断用 offset+page.size < total，永远为假 → 永远没有下一页。
+                        // 改成：满页就提示 next（下一页仍按 offset 继续扫，能拿到剩余命中）。
+                        if (total > offset + limit) break@outer
                     }
                 }
                 buildString {
                     appendLine("total=$total returned=${page.size} offset=$offset limit=$limit")
                     page.forEach { appendLine(it) }
-                    if (offset + page.size < total) appendLine("next: offset=${offset + page.size}")
+                    // 扫描提前结束时 total 是下限，满页就照样给 next
+                    if (offset + page.size < total || page.size >= limit) appendLine("next: offset=${offset + page.size}")
                 }.trimEnd()
             }
             "strings" -> {
@@ -578,11 +582,14 @@ object ApkTools {
                                 val desc = if (cls.startsWith("L")) cls else "L$cls;"
                                 var hit: String? = null
                                 for (n in dexNames) {
+                                    // 不能拿 DexFile(ByteArray(0)) 当回退：构造函数读 header 就抛越界，
+                                    // 会把真实错误（读不到条目 / 解析失败）盖掉。
                                     val dex = dexCache.getOrPut(n) {
-                                        runCatching { DexFile(ApkPackager.readEntry(src.absolutePath, n)!!) }.getOrNull()
-                                            ?: return@getOrPut DexFile(ByteArray(0))
+                                        val bytes = runCatching { ApkPackager.readEntry(src.absolutePath, n) }.getOrNull()
+                                        if (bytes == null) return@getOrPut DexFile(ByteArray(0))
+                                        runCatching { DexFile(bytes) }.getOrNull() ?: DexFile(ByteArray(0))
                                     }
-                                    if (dex.classIndexByDescriptor(desc) >= 0) { hit = n; break }
+                                    if (runCatching { dex.classIndexByDescriptor(desc) >= 0 }.getOrDefault(false)) { hit = n; break }
                                 }
                                 if (hit == null) {
                                     if (newClassDex == null) notFound.add(cls)

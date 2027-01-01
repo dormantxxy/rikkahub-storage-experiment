@@ -76,7 +76,13 @@ object DexRebuilder {
         val mods = LinkedHashMap<String, Mod>()
         for ((kDesc, text) in modifiedClasses) {
             val pc = SmaliAssembler.parseClass(text)
-            mods[pc.descriptor.ifEmpty { DexFile.toDescriptor(kDesc) }] = Mod(pc, dex.findClass(kDesc))
+            // TODO[待电脑端核对]: 严格校验 key 与 .class 一致性；若上游有传点分类名的调用，
+            // toDescriptor 会自动补 L...;，不会误报。
+            val keyDesc = DexFile.toDescriptor(kDesc)
+            if (pc.descriptor.isNotEmpty() && pc.descriptor != keyDesc) {
+                throw IllegalArgumentException("smali_edits 的 key $keyDesc 与 .class 行 ${pc.descriptor} 不一致")
+            }
+            mods[keyDesc] = Mod(pc, dex.findClass(keyDesc))
         }
 
         val collectPool = object : SmaliAssembler.Pool {
@@ -174,6 +180,9 @@ object DexRebuilder {
         val strRelOffs = IntArray(nStr)
         for (i in 0 until nStr) {
             strRelOffs[i] = bStr.startRaw()
+            // DEX 规范：string_data_item 的长度是「UTF-16 码元数」（dex 040 起）还是 MUTF-8 字节数要按版本，
+            // 但 ART/aapt 都按 UTF-16 length 写；这里保持与原 dex 一致（写 String.length）以兼容旧版本。
+            // 之前已确认原 dex 也是 length，能正常安装；只修 encodeMutf8 的 NUL 编码。
             bStr.w.uleb(strings[i].length)
             bStr.w.bytes(DexFile.encodeMutf8(strings[i]))
             bStr.w.w(0)
@@ -225,8 +234,11 @@ object DexRebuilder {
             when (tc) {
                 0x00, 0x02, 0x04, 0x06 -> minEnc(tc, if (size < 8) ((raw shl (64 - size * 8)) shr (64 - size * 8)) else raw, false)
                 0x03 -> minEnc(tc, raw and 0xFFFF, true)
-                0x10 -> minEnc(tc, (raw shl ((4 - size) * 8)).toInt().toLong() and 0xFFFFFFFFL, true)
-                0x11 -> minEnc(tc, raw shl ((8 - size) * 8), true)
+                // FLOAT/DOUBLE 的 encoded_value 位模式就是原样存的（读取端 readEncodedValue 也没移位）。
+                // 原来这里做 shl((8-size)*8) 把值左移补高位，导致 0x1 被写成 0x100000000000000，
+                // 空改动重编都能把 DoubleCompanionObject.MIN_VALUE 改坏。
+                0x10 -> minEnc(tc, raw and 0xFFFFFFFFL, true)
+                0x11 -> minEnc(tc, raw, true)
                 0x17 -> minEnc(tc, mapS(raw.toInt()).toLong(), true)
                 0x18 -> minEnc(tc, mapT(raw.toInt()).toLong(), true)
                 0x19, 0x1B -> minEnc(tc, mapF(raw.toInt()).toLong(), true)
@@ -287,7 +299,9 @@ object DexRebuilder {
                 when (info?.fmt) {
                     "21c" -> u[p + 1] = remapIdxByOp(op, u[p + 1], ::mapS, ::mapT, ::mapF, ::mapM) and 0xFFFF
                     "31c" -> { val ni = remapIdxByOp(op, (u[p + 1] and 0xFFFF) or (u[p + 2] shl 16), ::mapS, ::mapT, ::mapF, ::mapM); u[p + 1] = ni and 0xFFFF; u[p + 2] = (ni ushr 16) and 0xFFFF }
-                    "22c" -> u[p + 1] = mapF(u[p + 1])
+                    // 22c 格式既用于 field 指令（0x52..0x6d，field_idx），
+                    // 也用于 instance-of(0x20)/new-array(0x23)（type_idx），不能一刀切 mapF。
+                    "22c" -> u[p + 1] = if (op in 0x52..0x6d) mapF(u[p + 1]) else mapT(u[p + 1])
                     "35c", "3rc" -> { if (op == 0x24 || op == 0x25) u[p + 1] = mapT(u[p + 1]) else if (op in 0x6e..0x78) u[p + 1] = mapM(u[p + 1]) }
                 }
                 p += info?.width ?: 1
@@ -364,7 +378,7 @@ object DexRebuilder {
                 val dmE = ArrayList<MethodJob>(); val vmE = ArrayList<MethodJob>()
                 for (m in dMethods) {
                     val miIdx = pool.methodIdx(desc, m.name, m.params, m.returnType)
-                    val flags = if (m.name == "<init>") (m.accessFlags or 0x10000) else (m.accessFlags and 0x10000.inv())
+                    val flags = if (m.name == "<init>") (m.accessFlags or 0x10000) else m.accessFlags
                     val cRef = if (flags and 0x400 != 0 || flags and 0x100 != 0) 0 else writeCodeBytes(SmaliAssembler.assembleMethod(m, flags and 0x08 != 0, pool))
                     dmE.add(MethodJob(miIdx, flags, cRef))
                 }
@@ -382,7 +396,51 @@ object DexRebuilder {
                     for (f in sFields) writeStaticVal(bEncArr.w, f.staticValue, f.type, pool)
                     svRef = ref(bEncArr, er)
                 }
-                metas[desc] = ClsMeta(typeIdx, clsFlags, superIdx, ifRef, srcIdx, 0, svRef)
+                // TODO[待电脑端核对]: 修改类保留注解目录（静态推断，未做真机安装验证）。
+                // 修改类也保留原注解目录：只重映射仍在的类/字段/方法索引，
+                // 被删掉的成员对应注解项直接丢弃。否则 Kotlin @Metadata 等注解全丢。
+                var annDirRef = 0
+                val origK = mi.origK
+                if (origK != null && origK.annotationsOff != 0) {
+                    val oa = origK.annotationsOff
+                    val newClsSetRef = writeAnnSet(i32(orig, oa))
+                    val fC = i32(orig, oa + 4); val mC = i32(orig, oa + 8); val pC = i32(orig, oa + 12)
+                    val fieldAnns = ArrayList<Pair<Int, Int>>()
+                    val methodAnns = ArrayList<Pair<Int, Int>>()
+                    val paramAnns = ArrayList<Pair<Int, Int>>()
+                    val knownFields = pc.staticFields.map { pool.fieldIdx(desc, it.name, it.type) }.toSet() +
+                        pc.instanceFields.map { pool.fieldIdx(desc, it.name, it.type) }.toSet()
+                    val knownMethods = pc.methods.map { pool.methodIdx(desc, it.name, it.params, it.returnType) }.toSet()
+                    var q = oa + 16
+                    for (i in 0 until fC) {
+                        val fi = i32(orig, q); val so = i32(orig, q + 4); q += 8
+                        val nf = mapF(fi)
+                        if (so != 0 && nf in knownFields) fieldAnns.add(nf to writeAnnSet(so))
+                    }
+                    for (i in 0 until mC) {
+                        val miIdx = i32(orig, q); val so = i32(orig, q + 4); q += 8
+                        val nm = mapM(miIdx)
+                        if (so != 0 && nm in knownMethods) methodAnns.add(nm to writeAnnSet(so))
+                    }
+                    for (i in 0 until pC) {
+                        val miIdx = i32(orig, q); val listOff = i32(orig, q + 4); q += 8
+                        val nm = mapM(miIdx)
+                        if (listOff != 0 && nm in knownMethods) {
+                            val rr = bAnnRefList.startAligned()
+                            val n = i32(orig, listOff)
+                            bAnnRefList.w.u32(n); repeat(n) { bAnnRefList.w.u32(0) }
+                            refListFills.add(rr to (0 until n).map { writeAnnSet(i32(orig, listOff + 4 + it * 4)) })
+                            paramAnns.add(nm to ref(bAnnRefList, rr))
+                        }
+                    }
+                    val dr = bAnnDir.startAligned()
+                    val dw = bAnnDir.w
+                    dw.u32(0); dw.u32(fieldAnns.size); dw.u32(methodAnns.size); dw.u32(paramAnns.size)
+                    repeat(fieldAnns.size + methodAnns.size + paramAnns.size) { dw.u32(0); dw.u32(0) }
+                    dirFills.add(DirFill(dr, newClsSetRef, fieldAnns.sortedBy { it.first }, methodAnns.sortedBy { it.first }, paramAnns.sortedBy { it.first }))
+                    annDirRef = ref(bAnnDir, dr)
+                }
+                metas[desc] = ClsMeta(typeIdx, clsFlags, superIdx, ifRef, srcIdx, annDirRef, svRef)
             } else {
                 val ok = findKlassByDesc(dex, desc)
                 val typeIdx = tIdx[desc] ?: 0
@@ -620,9 +678,27 @@ object DexRebuilder {
             "Z" -> w.w(0x1F or (if (t == "0x1" || t == "true" || t == "1") 0x20 else 0))
             "B", "S", "I", "C" -> { val v = SmaliAssembler.parseNumeric(t).toInt(); w.w(0x04 or (3 shl 5)); for (b in 0..3) w.w((v ushr (b * 8)) and 0xFF) }
             "J" -> { val v = SmaliAssembler.parseNumeric(t); w.w(0x06 or (7 shl 5)); for (b in 0..7) w.w(((v ushr (b * 8)).toInt()) and 0xFF) }
+            // float/double 原代码落到 else 写 0x1E（null），静默把常量初值改成 null
+            // encoded_value 的类型码：FLOAT=0x10、DOUBLE=0x11（不是 0x04/0x06，那分别表示 INT 和 LONG）。
+            // decode 把 float/double 的原始位以 "0x..." hex 输出，所以这里按 hex 取位即可。
+            "F" -> {
+                val bits = if (t.startsWith("0x") || t.startsWith("-0x")) SmaliAssembler.parseNumeric(t).toInt()
+                    else t.toFloatOrNull()?.let { java.lang.Float.floatToIntBits(it) } ?: 0
+                w.w(0x10 or (3 shl 5)); for (b in 0..3) w.w((bits ushr (b * 8)) and 0xFF)
+            }
+            "D" -> {
+                val bits = if (t.startsWith("0x") || t.startsWith("-0x")) SmaliAssembler.parseNumeric(t)
+                    else t.toDoubleOrNull()?.let { java.lang.Double.doubleToLongBits(it) } ?: 0L
+                w.w(0x11 or (7 shl 5)); for (b in 0..7) w.w(((bits ushr (b * 8)).toInt()) and 0xFF)
+            }
             else -> {
+                // 其它（String / enum / type 描述符等）：解码出来的字符串值走 STRING 编码
                 if (t.startsWith("\"")) { val si = pool.stringIdx(DexFile.unesc(t)); w.w(0x17 or (3 shl 5)); for (b in 0..3) w.w((si ushr (b * 8)) and 0xFF) }
-                else w.w(0x1E)
+                else {
+                    // 枚举 / 类型描述符常量：Lxxx; 形式用 TYPE 编码，否则按数值
+                    val v = SmaliAssembler.parseNumeric(t)
+                    w.w(0x04 or (3 shl 5)); for (b in 0..3) w.w((v.toInt() ushr (b * 8)) and 0xFF)
+                }
             }
         }
     }

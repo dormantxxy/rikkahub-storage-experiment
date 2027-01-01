@@ -146,15 +146,18 @@ object ArscReader {
                         for (i in 0 until entryCount) {
                             val eo = p + hs + i * 2
                             if (eo + 2 > b.size) break
-                            val off = u16(b, eo) * 4
-                            if (off != 0) entryOffsets[i] = entriesBase + off
+                            val raw = u16(b, eo)
+                            // offset16 格式里 0xFFFF 才是 NO_ENTRY（不是 0；0 是第一条 entry 的合法偏移）
+                            if (raw != 0xFFFF) entryOffsets[i] = entriesBase + raw * 4
                         }
                     } else {
                         for (i in 0 until entryCount) {
                             val eo = p + hs + i * 4
                             if (eo + 4 > b.size) break
                             val off = u32(b, eo)
-                            if (off != 0xFFFFFFFF.toInt() && off != 0) entryOffsets[i] = entriesBase + off
+                            // 只有 0xFFFFFFFF 是 NO_ENTRY。off == 0 表示第一条 entry（就在 entriesBase），
+                            // 原代码把 off==0 也跳过 → 每个 type chunk 的 entry 0 永远查不到。
+                            if (off != 0xFFFFFFFF.toInt()) entryOffsets[i] = entriesBase + off
                         }
                     }
                     for ((entryIdx, eo) in entryOffsets) {

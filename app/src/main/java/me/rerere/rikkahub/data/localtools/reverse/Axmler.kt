@@ -284,6 +284,11 @@ object Axmler {
         return out
     }
 
+    // TODO[待电脑端核对]: resIds / attrTypes 目前按裸属性名索引，android:name 与自定义 name
+    // 可能串号。不能直接改成 "ns|name" 作 key：AXML 的 CHUNK_RESOURCE_MAP 是按字符串池里
+    // 裸属性名的 pool 索引映射的（见 493 行 resMapIds），改 key 会让 resMap 错位导致装包失败。
+    // 正确方向：保持字符串池里裸名不变，extra 一张「(nsUri, name) -> resourceId」表，
+    // 写 StartElem 属性时按 nsIdx+nameIdx 查这张表；attrTypes 同理。
     fun encode(xmlText: String, resIds: Map<String, Int> = emptyMap(), attrTypes: Map<String, Int> = emptyMap()): ByteArray {
         // 解析成事件流
         val events = ArrayList<Any>()
@@ -347,8 +352,16 @@ object Axmler {
                         if (aNameFull.startsWith("xmlns:")) {
                             nsDeclared[aNameFull.removePrefix("xmlns:")] = aVal
                         } else {
-                            val ns = if (aNameFull.startsWith("android:")) "http://schemas.android.com/apk/res/android" else null
-                            val plainName = aNameFull.substringAfter(':')
+                            // 除了 android:，其它前缀（app:/tools:/自定义）也必须保留命名空间 uri，
+                            // 否则回编后属性丢掉 nsUri 变成无命名空间属性，语义改变。
+                            val colon = aNameFull.indexOf(':')
+                            val pfx = if (colon > 0) aNameFull.substring(0, colon) else null
+                            val ns = when {
+                                pfx == null -> null
+                                pfx == "android" -> "http://schemas.android.com/apk/res/android"
+                                else -> nsDeclared[pfx]   // 从已声明的 xmlns 里查 uri，查不到则保持 null
+                            }
+                            val plainName = if (colon > 0) aNameFull.substring(colon + 1) else aNameFull
                             attrs.add(Attr(ns, plainName, aVal))
                         }
                     }
@@ -521,6 +534,30 @@ object Axmler {
                 TYPE_INT_BOOLEAN -> {
                     if (t == "true") return Triple(TYPE_INT_BOOLEAN, -1, -1)
                     if (t == "false") return Triple(TYPE_INT_BOOLEAN, 0, -1)
+                }
+                // 原类型是引用 / 字符串 / 颜色 / 尺寸等时必须照原类型编，
+                // 否则按值猜会变成 INT_BOOLEAN / INT_HEX，属性语义就变了。
+                TYPE_REFERENCE -> {
+                    val u = if (t.startsWith("0x") || t.startsWith("0X")) t.substring(2).toULongOrNull(16)?.toInt()
+                        else t.removePrefix("@").toIntOrNull()
+                    if (u != null) return Triple(TYPE_REFERENCE, u, -1)
+                }
+                TYPE_ATTRIBUTE -> {
+                    val u = t.removePrefix("?").removePrefix("0x").toULongOrNull(16)?.toInt()
+                    if (u != null) return Triple(TYPE_ATTRIBUTE, u, -1)
+                }
+                TYPE_STRING -> {
+                    val idx = poolMap[t] ?: -1
+                    return Triple(TYPE_STRING, idx, idx)
+                }
+                TYPE_FLOAT -> {
+                    val f = t.toFloatOrNull() ?: if (t.startsWith("0x")) java.lang.Float.intBitsToFloat(t.substring(2).toULongOrNull(16)?.toInt() ?: 0) else null
+                    if (f != null) return Triple(TYPE_FLOAT, java.lang.Float.floatToIntBits(f), -1)
+                }
+                in TYPE_INT_COLOR_ARGB8..TYPE_INT_COLOR_RGB4 -> {
+                    val hex = t.removePrefix("#")
+                    val u = hex.toULongOrNull(16)?.toInt()
+                    if (u != null) return Triple(forcedType, u, -1)
                 }
             }
         }

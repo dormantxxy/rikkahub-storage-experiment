@@ -83,6 +83,28 @@ object ApkSigner {
      * 用「条目名 -> SHA-256 base64」生成 V1 三件套。
      * 流式重打包时摘要是边写边算的，不用把条目内容留在内存里。
      */
+    /**
+     * JAR 规范的 72 字节折行：每行（含 CRLF）不超过 72 字节，超出部分换行且续行以单个空格开头。
+     * 条目名 UTF-8 后超过约 70 字节时（长包路径资源很常见）不折行会让 JarVerifier 解析错乱、
+     * V1 验签报 digest mismatch。
+     */
+    private fun appendJarLine(sb: StringBuilder, line: String) {
+        val bytes = line.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= 70) { sb.append(line).append("\r\n"); return }
+        // 按字节切，但不能把 UTF-8 多字节字符切断
+        var off = 0
+        var first = true
+        while (off < bytes.size) {
+            val maxChunk = if (first) 70 else 69
+            var end = minOf(off + maxChunk, bytes.size)
+            while (end < bytes.size && (bytes[end].toInt() and 0xC0) == 0x80) end--   // 回退到字符边界
+            val chunk = String(bytes, off, end - off, Charsets.UTF_8)
+            if (first) sb.append(chunk).append("\r\n") else sb.append(' ').append(chunk).append("\r\n")
+            first = false
+            off = end
+        }
+    }
+
     fun v1FilesFromDigests(digests: Map<String, String>, signer: SignerInfo, scheme: SignatureScheme = SignatureScheme.V1_V2_V3): Map<String, ByteArray> {
         // META-INF/ 下的条目与目录条目不进 MANIFEST.MF（JAR 规范要求，否则验签失败）
         val items = digests.filterKeys { !skipV1(it) }
@@ -91,7 +113,7 @@ object ApkSigner {
         mf.append("Manifest-Version: 1.0\r\n")
         mf.append("Created-By: RikkaHub Reverse Engine\r\n\r\n")
         for ((name, b) in items) {
-            mf.append("Name: ").append(name).append("\r\n")
+            appendJarLine(mf, "Name: $name")
             mf.append("SHA-256-Digest: ").append(b).append("\r\n\r\n")
         }
         val manifestBytes = mf.toString().toByteArray(Charsets.UTF_8)
@@ -105,11 +127,12 @@ object ApkSigner {
         sf.append("\r\n")
         // 每个条目段的摘要
         for ((name, b) in items) {
-            val sec = buildString {
-                append("Name: ").append(name).append("\r\n")
-                append("SHA-256-Digest: ").append(b).append("\r\n\r\n")
-            }
-            sf.append("Name: ").append(name).append("\r\n")
+            // MANIFEST.MF 里该条目的原文（必须和写进去的字节一致，含折行）
+            val secSb = StringBuilder()
+            appendJarLine(secSb, "Name: $name")
+            secSb.append("SHA-256-Digest: ").append(b).append("\r\n\r\n")
+            val sec = secSb.toString()
+            appendJarLine(sf, "Name: $name")
             sf.append("SHA-256-Digest: ").append(b64(MessageDigest.getInstance("SHA-256").digest(sec.toByteArray(Charsets.UTF_8)))).append("\r\n\r\n")
         }
         val sfBytes = sf.toString().toByteArray(Charsets.UTF_8)
@@ -351,7 +374,8 @@ object ApkSigner {
         val v3SignedData = ByteArrayOutputStream().also { o ->
             lp(o, digestsSeq)
             lp(o, certsSeq)
-            w32(o, 28)                    // minSDK
+            w32(o, 1)                     // minSDK：不高于任何设备，避免低于 28 的机型拒装 v3
+            // TODO[待电脑端核对]: 需用 apksigner verify --verbose 与 Android 7/8/9 真机安装验证 v3 minSdk=1
             w32(o, Int.MAX_VALUE)         // maxSDK
             lp(o, ByteArray(0))
         }.toByteArray()
@@ -379,7 +403,7 @@ object ApkSigner {
         }.toByteArray()
         fun signerBlockV3(signedData: ByteArray, sigs: ByteArray): ByteArray = ByteArrayOutputStream().also { v ->
             lp(v, signedData)
-            w32(v, 28)
+            w32(v, 1)
             w32(v, Int.MAX_VALUE)
             lp(v, sigs)
             lp(v, pubKeyBytes)

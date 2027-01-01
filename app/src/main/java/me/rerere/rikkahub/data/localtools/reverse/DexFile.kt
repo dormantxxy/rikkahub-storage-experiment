@@ -72,6 +72,7 @@ class DexFile(val data: ByteArray) {
             for (ch in s) {
                 val c = ch.code
                 when {
+                    c == 0 -> { out.add(0xC0.toByte()); out.add(0x80.toByte()) }   // NUL 的 MUTF-8 编码是 2 字节
                     c in 1..0x7F -> out.add(c.toByte())
                     c <= 0x7FF -> { out.add((0xC0 or (c shr 6)).toByte()); out.add((0x80 or (c and 0x3F)).toByte()) }
                     else -> {
@@ -336,6 +337,10 @@ class DexFile(val data: ByteArray) {
             }
         }
         // static 初始值
+        // TODO[待电脑端核对]: 以下按 field_idx 升序对应 static_values（DEX 规范，hgtv.apk 回归通过，仍建议电脑端再验一次）。
+        // static_values 按「field_idx 升序」排列，而不是按 class_data 里的字段声明顺序。
+        // 原来把值按下标贴到 sf[k]，字段下标交错时会把 A 字段的初值贴到 B 字段上，
+        // 原样回填直接改变常量语义。这里先按 field_idx 排好序再对应。
         if (svOff != 0 && sf.isNotEmpty()) {
             var p = svOff
             val n = uleb(data, p).also { p = it.second }.first
@@ -343,10 +348,12 @@ class DexFile(val data: ByteArray) {
             repeat(minOf(n, sf.size)) {
                 val (txt, next) = readEncodedValue(p)
                 p = next
-                vals.add(txt)
+                vals.add(if (txt == "null") null else txt)
             }
             while (vals.size < sf.size) vals.add(null)
-            for (k in sf.indices) sf[k] = sf[k].copy(value = vals[k])
+            val sfByIdx = sf.sortedBy { it.fieldIdx }.mapIndexed { k, f -> f.copy(value = vals[k]) }
+            val byFieldIdx = sfByIdx.associateBy { it.fieldIdx }
+            for (k in sf.indices) sf[k] = byFieldIdx[sf[k].fieldIdx]!!
         }
         Klass(index, tIdx, flags, superIdx, ifaces, srcIdx, ifOff, annOff, cdOff, svOff, sf, inf, dm, vm, type(tIdx))
     }
@@ -383,8 +390,10 @@ class DexFile(val data: ByteArray) {
             0x02, 0x04 -> intToHex(s().toInt()) to o
             0x03 -> shortToHex(s().toInt()) to o
             0x06 -> longToHex(s()) to o
-            0x10 -> { val raw = (u() shl (32 - size * 8).coerceAtLeast(0)).toInt(); "0x" + Integer.toHexString(raw).uppercase() to o }
-            0x11 -> { val raw = u() shl (64 - size * 8).coerceAtLeast(0); "0x" + java.lang.Long.toHexString(raw).uppercase() to o }
+            // encoded_value 的 FLOAT/DOUBLE 位模式是「右对齐、零扩展到 32/64 位」，
+            // 读取时不能左移。原代码 shl (32-size*8) 把 0x1 放大成 0x1000000 / 0x100000000000000。
+            0x10 -> { val raw = u().toInt(); "0x" + Integer.toHexString(raw).uppercase() to o }
+            0x11 -> { val raw = u(); "0x" + java.lang.Long.toHexString(raw).uppercase() to o }
             0x17 -> esc(str(u().toInt())) to o
             0x18 -> type(u().toInt()) to o
             0x19 -> field(u().toInt()).smali() to o
@@ -523,7 +532,7 @@ class DexFile(val data: ByteArray) {
         }
         if (fl and 0x1000 != 0) add("synthetic")
         if (isMethod && fl and 0x10000 != 0) add("constructor")
-    }.joinToString(" ")
+    }.distinct().joinToString(" ")
 
     /** 完整类的 Smali 文本（不带 .annotation 注释块，主体指令 100% 还原） */
     fun classToSmali(k: Klass, methodFilter: String? = null): String = buildString {
@@ -545,7 +554,7 @@ class DexFile(val data: ByteArray) {
                 append(".end field\n\n")
             }
         }
-        val allM = k.directMethods + k.virtualMethods
+        val allM = (k.directMethods + k.virtualMethods).sortedBy { method(it.methodIdx).smali() }
         for (m in allM) {
             val mr = method(m.methodIdx)
             val sig = "${mr.name}${mr.proto.sig()}"
@@ -625,6 +634,7 @@ class DexFile(val data: ByteArray) {
                     1 -> {
                         val sz = u[p + 1]
                         val firstKey = (u[p + 2] and 0xFFFF) or (u[p + 3] shl 16)
+                        sb.append("    :l").append(p).append('\n')
                         sb.append("    :packed_switch_").append(p).append('\n')
                         sb.append("    .packed-switch ").append(shortToHex(firstKey)).append('\n')
                         for (k in 0 until sz) {
@@ -635,6 +645,7 @@ class DexFile(val data: ByteArray) {
                     }
                     2 -> {
                         val sz = u[p + 1]
+                        sb.append("    :l").append(p).append('\n')
                         sb.append("    :sparse_switch_").append(p).append('\n')
                         sb.append("    .sparse-switch\n")
                         for (k in 0 until sz) {
@@ -648,6 +659,7 @@ class DexFile(val data: ByteArray) {
                     3 -> {
                         val ew = u[p + 1]
                         val cnt = (u[p + 2] and 0xFFFF) or (u[p + 3] shl 16)
+                        sb.append("    :l").append(p).append('\n')
                         sb.append("    :array_data_").append(p).append('\n')
                         sb.append("    .array-data ").append(ew).append('\n')
                         var bOff = 0

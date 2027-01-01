@@ -19,7 +19,7 @@ object SmaliAssembler {
 
     data class ParsedMethod(
         val accessFlags: Int, val name: String, val params: List<String>, val returnType: String,
-        val registersSize: Int?, val codeLines: List<String>,
+        val registersSize: Int?, val localsSize: Int? = null, val codeLines: List<String>,
         val paramNames: List<String?> = emptyList(),
     ) {
         val methodIdxKey: String get() = name + "(" + params.joinToString("") + ")" + returnType
@@ -43,8 +43,8 @@ object SmaliAssembler {
             "protected" -> fl = fl or 0x04
             "static" -> fl = fl or 0x08
             "final" -> fl = fl or 0x10
-            "super", "interface" -> fl = fl or 0x20
-            "synchronized" -> fl = fl or 0x20
+            "super", "synchronized" -> fl = fl or 0x20
+            "interface" -> fl = fl or 0x200
             "volatile" -> fl = fl or 0x40
             "bridge" -> fl = fl or 0x40
             "transient" -> fl = fl or 0x80
@@ -61,6 +61,13 @@ object SmaliAssembler {
             // class 的 super 标志位为 0x20 而非 interface
         }
         return fl
+    }
+
+    /** .locals 换算成 .registers 需要的「参数占用寄存器数」（long/double 占 2）。 */
+    private fun methodLocalInsCount(params: List<String>, isStatic: Boolean): Int {
+        var n = if (isStatic) 0 else 1
+        for (p in params) n += if (p == "J" || p == "D") 2 else 1
+        return n
     }
 
     fun parseClass(smali: String): ParsedClass {
@@ -117,8 +124,10 @@ object SmaliAssembler {
                     val fl = parseFlags(tokens.dropLast(if (last.contains(':')) 1 else 2), false) or (if (isStatic) 0x08 else 0)
                     val pf = ParsedField(fl, name, type, value, isStatic)
                     if (isStatic) sFields.add(pf) else iFields.add(pf)
-                    // 跳到 .end field
-                    while (i < lines.size && !lines[i].trim().startsWith(".end field")) i++
+                    // 只在下一行就是 .end field 时吞掉它（循环底部还有 i++，所以这里只 +1）。
+                    // 原写法无条件往后找 .end field，标准单行 `.field public x:I`（没有 .end field）
+                    // 会一路吞到下一个 .end field，把中间的字段和方法全部丢掉。
+                    if (i + 1 < lines.size && lines[i + 1].trim().startsWith(".end field")) i += 1
                 }
                 line.startsWith(".method") -> {
                     val tokens = splitTokens(line.removePrefix(".method").trim())
@@ -137,18 +146,26 @@ object SmaliAssembler {
                     if (name == "<init>") flags = flags or 0x10000
                     val body = ArrayList<String>()
                     var regs: Int? = null
+                    var localsCount: Int? = null
                     methodOpen = true
                     i++
                     while (i < lines.size && !lines[i].trim().startsWith(".end method")) {
                         val l = lines[i].trim()
                         if (l.startsWith(".registers")) regs = l.removePrefix(".registers").trim().toIntOrNull()
+                        else if (l.startsWith(".locals")) {
+                            // .locals N = 局部变量数（不含参数），换算需要 isStatic，记下来在 assembleMethod 里算
+                            l.removePrefix(".locals").trim().toIntOrNull()?.let { localsCount = it }
+                        }
                         else if (l.isNotEmpty() && !l.startsWith(".param") && !l.startsWith(".line") && !l.startsWith(".local") && !l.startsWith(".end local") && !l.startsWith(".restart local") && !l.startsWith(".prologue") && !l.startsWith(".epilogue")) {
                             body.add(l)
                         }
                         i++
                     }
                     if (i < lines.size) methodOpen = false   // 正常遇到 .end method
-                    methods.add(ParsedMethod(flags, name, params, ret, regs, body))
+                    methods.add(ParsedMethod(
+                        accessFlags = flags, name = name, params = params, returnType = ret,
+                        registersSize = regs, localsSize = localsCount, codeLines = body,
+                    ))
                 }
             }
             i++
@@ -221,7 +238,7 @@ object SmaliAssembler {
     // ==================== 方法体编码 ====================
 
     private data class InsnItem(val line: String, val label: String?, val op: DalvikOp?, val pseudoKind: Int = 0, var width: Int = 1, var pos: Int = 0)
-    private data class CatchSpec(val types: List<String>, val startLabel: String, val endLabel: String, val handlerLabel: String)
+    private data class CatchSpec(val types: List<String>, val startLabel: String, val endLabel: String, val handlerLabel: String, val groupKey: String = "")
 
     fun parseNumeric(s: String, bits: Int = 32): Long {
         var t = s.trim()
@@ -308,11 +325,26 @@ object SmaliAssembler {
                     val close = raw.indexOf('}')
                     if (open > 0 && close > open) {
                         val before = raw.substring(0, open).trim()
-                        val range = raw.substring(open + 1, close).trim().split("..").map { it.trim().removePrefix(":") }
+                        // 范围写法是「:a .. :b :c .. :d ...」多段并列。
+                        // 不能按 ".." split：`":l23 .. :l29 :l42 .. :l48"` 会切成
+                        // ["l23", "l29 :l42", "l48"] —— 中间两段粘一起，标签全查不到。
+                        // 正确做法：去掉 ".." 之后按空白分词，两两配对。
+                        val rangeToks = raw.substring(open + 1, close).replace("..", " ")
+                            .trim().split(Regex("\\s+")).map { it.trim().removePrefix(":") }
                         val handler = raw.substring(close + 1).trim().removePrefix(":").trim()
-                        val typeStr = before.removePrefix(".catch").trim()
-                        val type = if (typeStr == ".catchall" || typeStr.isEmpty()) "" else typeStr
-                        if (range.size == 2) catchSpecs.add(CatchSpec(if (type.isEmpty()) emptyList() else listOf(type), range[0], range[1], handler))
+                        // .catchall 的 before 是 ".catchall"；removePrefix(".catch") 后剩 "all"，
+                        // 原代码拿 "all" 去跟 ".catchall" 比，永远不相等 → 变成 catch Lall; 类。
+                        val typeStr = before.removePrefix(".catchall").removePrefix(".catch").trim()
+                        val type = if (before.startsWith(".catchall") || typeStr.isEmpty()) "" else typeStr
+                        // 一条 .catch 可覆盖多段范围，每段生成一条 CatchSpec（合进同一个 try 组）
+                        val types = if (type.isEmpty()) emptyList() else listOf(type)
+                        val gk = (0 until rangeToks.size step 2)
+                            .map { "${rangeToks[it]}..${rangeToks[it + 1]}" }.sorted().joinToString("|")
+                        var ri = 0
+                        while (ri + 1 < rangeToks.size) {
+                            catchSpecs.add(CatchSpec(types, rangeToks[ri], rangeToks[ri + 1], handler, gk))
+                            ri += 2
+                        }
                     }
                 }
                 else -> {
@@ -327,7 +359,7 @@ object SmaliAssembler {
         // 计算寄存器数（若未写 .registers 自动推断最大寄存器号 + insSize）
         val insParams = method.params.size + if (isStatic) 0 else 1
         val localsRegs = method.registersSize
-        val maxRegHolder = AtomicInt(0)
+        val maxRegHolder = AtomicInt(-1)
         val touchRegCb: (Int) -> Unit = { r -> if (r > maxRegHolder.v) maxRegHolder.v = r }
 
         // 收集每个 label 指向的指令下标
@@ -355,8 +387,17 @@ object SmaliAssembler {
         val encOut = ArrayList<IntArray>()
         for (it in items) encOut.add(encodeInsn(it, it.pos, labels, pool, method, touchRegCb))
 
-        val insParamsCount = method.params.size + if (isStatic) 0 else 1
-        val useRegs = maxOf(localsRegs ?: 0, maxRegHolder.v + 1, insParamsCount)
+        // 正确处理 long/double 参数占 2 个寄存器：insSize 必须按 slots 计，
+        // 否则手写的 `.locals N` + J/D 参数会让 regsSize 少算，且 .registers 0 的
+        // 无参实例方法会被强制抬到 1（insParamsCount 只用于 code_item.ins_size，
+        // 不是 registers_size 下限）。
+        var insParamsCount = if (isStatic) 0 else 1
+        for (p in method.params) insParamsCount += if (p == "J" || p == "D") 2 else 1
+        // .locals N 表示「局部变量 N 个，不含参数」，换算成总寄存器数要加参数占用（long/double 占 2）
+        val localsAsRegs = method.localsSize?.let { it + methodLocalInsCount(method.params, isStatic) }
+        // 空方法体且显式写了 .registers 0 时必须保持 0：
+        // maxRegHolder 初始为 0，+1 会把 0 抬成 1，造成空方法（如 <clinit>）寄存器数漂移。
+        val useRegs = maxOf(localsRegs ?: 0, localsAsRegs ?: 0, maxRegHolder.v + 1)
 
         val units = ArrayList<Int>()
         for (arr in encOut) for (u in arr) units.add(u and 0xFFFF)
@@ -366,17 +407,15 @@ object SmaliAssembler {
         val triesRec = ArrayList<TryRec>()
         val rangeGroups = LinkedHashMap<String, MutableList<CatchSpec>>()
         for (c in catchSpecs) {
-            val key = "${c.startLabel}|${c.endLabel}"
-            rangeGroups.getOrPut(key) { ArrayList() }.add(c)
+            rangeGroups.getOrPut(c.groupKey) { ArrayList() }.add(c)
         }
         val groupBlocks = ArrayList<Pair<Int, ByteArray>>()
         var accDataBytes = 0
         for ((_, group) in rangeGroups) {
             val block = ByteArrayOutputStream()
-            val nonCatchAll = group.filter { it.types.isNotEmpty() }
+            val nonCatchAll = group.filter { it.types.isNotEmpty() }.distinctBy { it.types[0] }
             val catchAll = group.filter { it.types.isEmpty() }
-            val sizeVal = if (catchAll.isNotEmpty()) nonCatchAll.size + 1 else nonCatchAll.size
-            writeSleb(block, if (catchAll.isNotEmpty()) -sizeVal else sizeVal)
+            writeSleb(block, if (catchAll.isNotEmpty()) -nonCatchAll.size else nonCatchAll.size)
             for (sp in nonCatchAll) {
                 writeUleb(block, pool.typeIdx(DexFile.toDescriptor(sp.types[0])))
                 writeUleb(block, labels[sp.handlerLabel] ?: 0)
@@ -421,13 +460,21 @@ object SmaliAssembler {
         for (u in units) w16(u)
         if (insnsSize % 2 != 0 && triesDedup.isNotEmpty()) w16(0) // 4 字节对齐 padding
         if (triesDedup.isNotEmpty()) {
-            for (t in triesDedup) { w32(t.start); w16(t.count); w16(t.relOff) }
-            val total = 1 + accDataBytes
-            // encoded_catch_handler_list size 用 uleb（小于 128 用 1 字节，否则 uleb 宽度变化不影响 relOff，因为 relOff 是相对 list 数据起点！）
+            // handler_off 相对「handler 数据区起点」（= tries 数组之后、encoded_catch_handler_list 的 size uleb 之后），
+            // 也就是必须加上 uleb(handler_list_size) 的字节数。少加 1 会让 handler 指到 size uleb 本身 →
+            // 反汇编时 handler 地址算成 0，生成 :l0 标签，try 表整体错位。
+            val hdrBytes = ulebSizeOf(groupBlocks.size)
+            for (t in triesDedup) { w32(t.start); w16(t.count); w16(hdrBytes + t.relOff) }
             writeUleb(out, groupBlocks.size)
             for (gb in groupBlocks) out.write(gb.second)
         }
         return out.toByteArray()
+    }
+
+    /** 解析 :pswitch_<十进制地址> / :sswitch_<地址> / :l<地址> / :array_data_<地址> 里内嵌的地址。 */
+    private fun pswitchAddr(lbl: String): Int? {
+        val m = Regex("""^(?:pswitch|sswitch|l|packed_switch|sparse_switch|array_data|try_start)_?(\d+)$""").find(lbl) ?: return null
+        return m.groupValues[1].toIntOrNull()
     }
 
     private fun countRegsInBraces(line: String): Int {
@@ -438,6 +485,9 @@ object SmaliAssembler {
     }
 
     private class AtomicInt(var v: Int)
+
+    /** 一个值写成 uleb 后占几个字节。 */
+    private fun ulebSizeOf(v: Int): Int { var x = v; var n = 1; while (x > 0x7F) { x = x ushr 7; n++ }; return n }
 
     private fun writeUleb(out: ByteArrayOutputStream, value: Int) {
         var v = value
@@ -470,13 +520,24 @@ object SmaliAssembler {
     }
 
     private fun convertPRegs(line: String, method: ParsedMethod, isStatic: Boolean, regs: Int): String {
-        if (!Regex("\\bp\\d+\\b").containsMatchIn(line)) return line
+        val regRe = Regex("""(?<=[\s,{])p(\d+)(?=[\s,}]|$)""")
+        if (!regRe.containsMatchIn(line)) return line
         val ins = method.params.size + if (isStatic) 0 else 1
         val base = regs - ins
-        return line.replace(Regex("\\bp(\\d+)\\b")) { m -> "v" + (base + m.groupValues[1].toInt()) }
+        return line.replace(regRe) { m -> "v" + (base + m.groupValues[1].toInt()) }
     }
 
     private fun encodeInsn(it: InsnItem, pos: Int, labels: Map<String, Int>, pool: Pool, method: ParsedMethod, touchReg: (Int) -> Unit): IntArray {
+        // pN 参数寄存器换算成 vN：标准 smali 用 p0/p1 指参数，方法体内必须换成绝对寄存器号。
+        // convertPRegs 之前写了但从没被调用，手写 smali 的 p0/p1 会被当成 v0/v1 → 寄存器全错位。
+        val useRegsForP = maxOf(method.registersSize ?: 0,
+            method.localsSize?.let { it + methodLocalInsCount(method.params, (method.accessFlags and 0x08) != 0) } ?: 0)
+        // convertPRegs 只在「手写标准 smali 用 pN」时生效；apk_smali 反汇编输出全是 vN，
+        // 一旦对字符串字面量/类名里的 "p0" 做替换，会把 "p0" 改成 "v1"、把 "LA1/p0;" 改成 "LA1/v9;"
+        // （见 LA1/C0;、LA1/F0; 回归）。只在 token 里出现真正的 pN 寄存器时才转换。
+        val hasPReg = Regex("""(?<=[\s,{])p\d+(?=[\s,}]|$)""").containsMatchIn(it.line)
+        val srcLine = if (hasPReg && useRegsForP > 0) convertPRegs(it.line, method, (method.accessFlags and 0x08) != 0, useRegsForP) else it.line
+        val it = it.copy(line = srcLine)
         // 伪指令 payload
         if (it.pseudoKind == 1) {
             // .packed-switch firstKey key1 lbl1,key2 lbl2...
@@ -487,8 +548,11 @@ object SmaliAssembler {
             arr.add(0x0100); arr.add(pairs.size); arr.add(firstKey and 0xFFFF); arr.add((firstKey ushr 16) and 0xFFFF)
             for (p in pairs) {
                 val parts = p.trim().split(Regex("\\s+"))
-                val lbl = parts.last().removePrefix(":").removePrefix("l")
-                val target = labels[lbl.removePrefix(":")] ?: labels[lbl] ?: 0
+                // DexFile 输出的 case 目标是 :pswitch_<地址>，这个标签从不单独成行
+                // （payload 段落是内联写的），所以 labels 里查不到。原代码 removePrefix("l") 又剥错了，
+                // 结果 target=0 → 所有 case 都跳回方法开头，switch 逻辑全废。
+                val lbl = parts.last().removePrefix(":")
+                val target = labels[lbl] ?: pswitchAddr(lbl) ?: 0
                 val off = target - pos
                 arr.add(off and 0xFFFF); arr.add((off ushr 16) and 0xFFFF)
             }
@@ -504,7 +568,8 @@ object SmaliAssembler {
             }
             for (k in 1 until toks.size step 2) {
                 val lbl = toks[k].removePrefix(":")
-                val target = labels[lbl] ?: 0
+                // 同上：:sswitch_<地址> 是内嵌地址的伪标签，labels 里没有
+                val target = labels[lbl] ?: pswitchAddr(lbl) ?: 0
                 val off = target - pos
                 arr.add(off and 0xFFFF); arr.add((off ushr 16) and 0xFFFF)
             }
@@ -543,6 +608,11 @@ object SmaliAssembler {
             "10t" -> {
                 val t = s.substringAfter(' ').trim()
                 val off = if (t.startsWith(":")) lblOff(t) else t.toInt()
+                // 超 ±127 不能静默截断：原代码 off and 0xFF 直接把偏移截掉，跳转飞到别的地址，
+                // 生成的 dex 能过格式自检但一跑就崩。改完代码行数变多时很容易触发。
+                if (off !in -128..127) {
+                    throw IllegalArgumentException("跳转偏移 $off 超出 10t 范围（±127）：$s —— 改用 goto/16（20t）或 goto/32（30t）")
+                }
                 intArrayOf(op.code or ((off and 0xFF) shl 8))
             }
             "11x" -> {
@@ -561,7 +631,11 @@ object SmaliAssembler {
                 touchReg(a); touchReg(b)
                 intArrayOf(op.code or (a shl 8) or (b shl 12))
             }
-            "20t" -> intArrayOf(op.code, lblOff(s.substringAfter(' ')))
+            "20t" -> {
+                val off = lblOff(s.substringAfter(' '))
+                if (off !in -32768..32767) throw IllegalArgumentException("跳转偏移 $off 超出 20t 范围（±32767）：$s —— 改用 goto/32（30t）")
+                intArrayOf(op.code, off and 0xFFFF)
+            }
             "30t" -> {
                 val off = lblOff(s.substringAfter(' '))
                 intArrayOf(op.code, off and 0xFFFF, (off ushr 16) and 0xFFFF)

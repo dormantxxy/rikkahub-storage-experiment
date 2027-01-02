@@ -384,8 +384,18 @@ object SmaliAssembler {
         }
         for (it in items) if (it.label != null) labels[it.label!!] = it.pos
 
+        // switch payload 地址 -> 引用它的 switch 指令地址（DEX 规范：case 偏移相对 switch 指令地址）
+        val switchBase = HashMap<Int, Int>()
+        for (x in items) {
+            val code = x.op?.code ?: continue
+            if (code != 0x2b && code != 0x2c) continue
+            val tok = x.line.substringAfterLast(',').trim().removePrefix(":")
+            val target = labels[tok] ?: continue
+            switchBase.putIfAbsent(target, x.pos)
+        }
+
         val encOut = ArrayList<IntArray>()
-        for (it in items) encOut.add(encodeInsn(it, it.pos, labels, pool, method, touchRegCb))
+        for (it in items) encOut.add(encodeInsn(it, it.pos, labels, pool, method, touchRegCb, switchBase))
 
         // 正确处理 long/double 参数占 2 个寄存器：insSize 必须按 slots 计，
         // 否则手写的 `.locals N` + J/D 参数会让 regsSize 少算，且 .registers 0 的
@@ -395,9 +405,11 @@ object SmaliAssembler {
         for (p in method.params) insParamsCount += if (p == "J" || p == "D") 2 else 1
         // .locals N 表示「局部变量 N 个，不含参数」，换算成总寄存器数要加参数占用（long/double 占 2）
         val localsAsRegs = method.localsSize?.let { it + methodLocalInsCount(method.params, isStatic) }
-        // 空方法体且显式写了 .registers 0 时必须保持 0：
-        // maxRegHolder 初始为 0，+1 会把 0 抬成 1，造成空方法（如 <clinit>）寄存器数漂移。
-        val useRegs = maxOf(localsRegs ?: 0, localsAsRegs ?: 0, maxRegHolder.v + 1)
+        // registers_size 必须 ≥ ins_size（ART/DEX 校验硬性要求）：
+        // 都没写 `.registers`/`.locals`、又只用了参数寄存器 p0.. 时（空方法体 + 直接 return p0 这类），
+        // 仅靠 maxRegHolder 推不出来，必须把参数槽数当下限兜底。
+        // 同时 maxRegHolder 初始 -1（写了 .registers 0 的静态空方法保持 0，不被 +1 抬成 1）。
+        val useRegs = maxOf(localsRegs ?: 0, localsAsRegs ?: 0, insParamsCount, maxRegHolder.v + 1)
 
         val units = ArrayList<Int>()
         for (arr in encOut) for (u in arr) units.add(u and 0xFFFF)
@@ -522,12 +534,14 @@ object SmaliAssembler {
     private fun convertPRegs(line: String, method: ParsedMethod, isStatic: Boolean, regs: Int): String {
         val regRe = Regex("""(?<=[\s,{])p(\d+)(?=[\s,}]|$)""")
         if (!regRe.containsMatchIn(line)) return line
-        val ins = method.params.size + if (isStatic) 0 else 1
+        // ins 是参数占用的寄存器槽数（long/double 占 2 槽、非静态加 this），不是参数个数：
+        // 之前按 params.size 算，遇到 wide 参数 base 会多 1 及以上 → p0 落进 long 的后半槽。
+        val ins = methodLocalInsCount(method.params, isStatic)
         val base = regs - ins
         return line.replace(regRe) { m -> "v" + (base + m.groupValues[1].toInt()) }
     }
 
-    private fun encodeInsn(it: InsnItem, pos: Int, labels: Map<String, Int>, pool: Pool, method: ParsedMethod, touchReg: (Int) -> Unit): IntArray {
+    private fun encodeInsn(it: InsnItem, pos: Int, labels: Map<String, Int>, pool: Pool, method: ParsedMethod, touchReg: (Int) -> Unit, switchBase: Map<Int, Int>): IntArray {
         // pN 参数寄存器换算成 vN：标准 smali 用 p0/p1 指参数，方法体内必须换成绝对寄存器号。
         // convertPRegs 之前写了但从没被调用，手写 smali 的 p0/p1 会被当成 v0/v1 → 寄存器全错位。
         val useRegsForP = maxOf(method.registersSize ?: 0,
@@ -542,6 +556,7 @@ object SmaliAssembler {
         if (it.pseudoKind == 1) {
             // .packed-switch firstKey key1 lbl1,key2 lbl2...
             val rest = it.line.removePrefix(".packed-switch").trim()
+            val base = switchBase[pos] ?: pos
             val firstKey = parseNumeric(rest.substringBefore(' ').trim()).toInt()
             val pairs = splitArgs(rest.substringAfter(' ').trim())
             val arr = ArrayList<Int>()
@@ -553,13 +568,14 @@ object SmaliAssembler {
                 // 结果 target=0 → 所有 case 都跳回方法开头，switch 逻辑全废。
                 val lbl = parts.last().removePrefix(":")
                 val target = labels[lbl] ?: pswitchAddr(lbl) ?: 0
-                val off = target - pos
+                val off = target - base
                 arr.add(off and 0xFFFF); arr.add((off ushr 16) and 0xFFFF)
             }
             return arr.toIntArray()
         }
         if (it.pseudoKind == 2) {
             val toks = splitTokens(it.line.removePrefix(".sparse-switch").trim())
+            val base = switchBase[pos] ?: pos
             val arr = ArrayList<Int>()
             arr.add(0x0200); arr.add(toks.size / 2)
             for (k in 0 until toks.size step 2) {
@@ -570,7 +586,7 @@ object SmaliAssembler {
                 val lbl = toks[k].removePrefix(":")
                 // 同上：:sswitch_<地址> 是内嵌地址的伪标签，labels 里没有
                 val target = labels[lbl] ?: pswitchAddr(lbl) ?: 0
-                val off = target - pos
+                val off = target - base
                 arr.add(off and 0xFFFF); arr.add((off ushr 16) and 0xFFFF)
             }
             return arr.toIntArray()
@@ -774,6 +790,19 @@ object SmaliAssembler {
                 for (r in regs) touchReg(r)
                 intArrayOf(op.code or (((cnt shl 4) or g) shl 8), refIdx, (c0) or (d shl 4) or (e shl 8) or (f shl 12), protoIdx)
             }
+            "4rcc" -> {
+                val open = s.indexOf('{'); val close = s.indexOf('}')
+                val inside = s.substring(open + 1, close).trim()
+                val m = Regex("""v(\d+)\s*\.\.\s*v(\d+)""").find(inside)
+                val start: Int; val cnt: Int
+                if (m != null) { start = m.groupValues[1].toInt(); cnt = m.groupValues[2].toInt() - start + 1 }
+                else { val single = inside.removePrefix("v").toIntOrNull() ?: 0; start = single; cnt = if (inside.isEmpty()) 0 else 1 }
+                touchReg(start); touchReg(start + (if (cnt > 0) cnt - 1 else 0))
+                val partsTail = splitArgs(s.substring(close + 1).trim().removePrefix(","))
+                val refIdx = resolveRef(op.code, partsTail.getOrElse(0) { "" }, pool)
+                val protoIdx = resolveProtoDesc(partsTail.getOrElse(1) { "()V" }, pool)
+                intArrayOf(op.code or (cnt shl 8), refIdx and 0xFFFF, start, protoIdx)
+            }
             else -> intArrayOf(0)
         }
     }
@@ -809,7 +838,7 @@ object SmaliAssembler {
                 val type = s.substring(colon + 1)
                 pool.fieldIdx(owner, name, type)
             }
-            op in 0x6e..0x72 || op in 0x74..0x78 -> {
+            op in 0x6e..0x72 || op in 0x74..0x78 || op == 0xfa || op == 0xfb -> {
                 val arrow = s.indexOf("->")
                 val open = s.indexOf('(', arrow)
                 val close = s.indexOf(')', open)

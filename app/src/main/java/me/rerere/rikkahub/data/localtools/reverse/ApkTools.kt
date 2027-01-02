@@ -249,6 +249,7 @@ object ApkTools {
                 // 流式：命中即计数/取页，不再堆积到 20000 条大列表
                 var total = 0
                 val page = ArrayList<String>()
+                var hasMore = false
                 fun hit(line: String) {
                     if (total >= offset && page.size < limit) page.add(line)
                     total++
@@ -259,22 +260,24 @@ object ApkTools {
                     for (idx in 0 until dex.classDefsSize) {
                         // 只取描述符与方法下标，不解析方法体：完整 getClass 会把 1.7 万个类的指令全解析出来导致 OOM
                         val (desc, methodIdx) = runCatching { dex.classSummary(idx) }.getOrNull() ?: continue
-                        if (desc.contains(q, ignoreCase = true)) hit("$n 类 $desc")
+                        if (desc.contains(q, ignoreCase = true)) {
+                            hit("$n 类 $desc")
+                            if (total > offset + limit) { hasMore = true; break@outer }
+                        }
                         for (mi in methodIdx) {
                             val md = runCatching { dex.method(mi) }.getOrNull() ?: continue
-                            if (md.name.contains(q, ignoreCase = true)) hit("$n 方法 $desc->${md.name}")
+                            if (md.name.contains(q, ignoreCase = true)) {
+                                hit("$n 方法 $desc->${md.name}")
+                                // 多扫到 1 条才停，用来确认后面确实还有命中（不会凭空给出空 next）
+                                if (total > offset + limit) { hasMore = true; break@outer }
+                            }
                         }
-                        // 这里提前 break 是为了不扫完全部 1.7 万个类，但 total 会变成下限值。
-                        // 原来的 next 判断用 offset+page.size < total，永远为假 → 永远没有下一页。
-                        // 改成：满页就提示 next（下一页仍按 offset 继续扫，能拿到剩余命中）。
-                        if (total > offset + limit) break@outer
                     }
                 }
                 buildString {
-                    appendLine("total=$total returned=${page.size} offset=$offset limit=$limit")
+                    appendLine("total=$total returned=${page.size} offset=$offset limit=$limit" + if (hasMore) " (至少)" else "")
                     page.forEach { appendLine(it) }
-                    // 扫描提前结束时 total 是下限，满页就照样给 next
-                    if (offset + page.size < total || page.size >= limit) appendLine("next: offset=${offset + page.size}")
+                    if (hasMore) appendLine("next: offset=${offset + page.size}")
                 }.trimEnd()
             }
             "strings" -> {
@@ -499,7 +502,7 @@ object ApkTools {
 
     private fun apkBuildTool(context: android.content.Context, workDir: () -> String) = Tool(
         name = "apk_build",
-        description = "重建 APK：edits 替换/删除条目（JSON 数组，{name,content} 替换、{name,delete:true} 删除、{name,content_base64} 二进制）；smali_edits 改 dex 里的类代码（JSON 对象 {类描述符: smali 全文}，先用 apk_smali 拿 smali 改完回填）；再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
+        description = "重建 APK：edits 替换/删除条目（JSON 数组，{name,content} 替换、{name,delete:true} 删除、{name,content_base64} 二进制）；smali_edits 改 dex 里的类代码（JSON 对象 {类描述符: smali 全文}，先用 apk_smali 拿 smali 改完回填）；so_patches 改 APK 内 .so 字节（JSON 数组 [{name,patches:[{offset|vaddr|symbol,delta?,bytes,expect?,note?}]}]，先用 so_disasm 确认）；再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -509,6 +512,7 @@ object ApkTools {
                     putEnum("scheme", listOf("v1", "v2", "v3", "v1+v2", "v1+v3", "v2+v3", "v1+v2+v3"), "签名方案，默认 v1+v2+v3")
                     putStr("smali_edits", "JSON 对象字符串 {类描述符: smali 全文}，改 dex 里的类代码（如 Lme/foo/Bar;）。先用 apk_smali 拿 smali，改完回填。类不存在时按新增类处理")
                     putStr("dex", "新增类放到哪个 dex（如 2 或 classes2.dex），缺省放第一个 dex")
+                    putStr("so_patches", "JSON 数组字符串：[{name:\"lib/arm64-v8a/libx.so\", patches:[{offset|vaddr|symbol, delta?, bytes:\"十六进制\", expect?,\"note?}]}]。先用 so_disasm 确认指令字节，再改 .so 并随 APK 一起重签")
                 },
                 required = listOf("path", "out"),
             )
@@ -615,6 +619,31 @@ object ApkTools {
                         }
                     }
 
+                    // so_patches：APK 内 .so 字节补丁（读条目 → SoFile.patch → 作为替换条目一起重签）
+                    val soPatchesRaw = o["so_patches"].text()
+                    val soPatchSummary = ArrayList<String>()
+                    if (!soPatchesRaw.isNullOrBlank()) {
+                        val arr = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(soPatchesRaw).jsonArray }.getOrNull()
+                            ?: return@runCatching "so_patches 必须是 JSON 数组 [{name, patches:[...]}]"
+                        for ((idx, el) in arr.withIndex()) {
+                            val e = runCatching { el.jsonObject }.getOrNull()
+                                ?: return@runCatching "so_patches[$idx] 不是 JSON 对象"
+                            val name = e["name"].text() ?: return@runCatching "so_patches[$idx] 缺少 name（APK 内条目名，如 lib/arm64-v8a/libx.so）"
+                            if (name in removed) return@runCatching "so_patches 与 edits 删除冲突：$name"
+                            if (name in replacements) return@runCatching "edits 与 so_patches 冲突：$name 同时出现在两边，请只保留一种"
+                            val pArr = runCatching { e["patches"]?.jsonArray }.getOrNull()
+                                ?: return@runCatching "so_patches[$idx] 缺少 patches 数组"
+                            val origBytes = ApkPackager.readEntry(src.absolutePath, name)
+                                ?: return@runCatching "APK 里找不到条目 $name（可用 so_open 查看 APK 内的 .so 列表）"
+                            if (!SoFile.isElf(origBytes)) return@runCatching "$name 不是 ELF 文件"
+                            val so = try { SoFile(origBytes) } catch (ex: SoFile.ElfException) { return@runCatching "$name 解析失败：${ex.message}" }
+                            val specs = try { SoTools.parsePatchArray(pArr) } catch (ex: IllegalArgumentException) { return@runCatching "$name：${ex.message}" }
+                            val (patchedBytes, applied) = try { so.patch(specs) } catch (ex: SoFile.ElfException) { return@runCatching "$name：${ex.message}" }
+                            replacements[name] = patchedBytes
+                            soPatchSummary.add("$name: ${applied.size} 处（${applied.joinToString("；") { a -> "${a.target} → offset=0x${a.offset.toString(16)} before=[${SoFile.hex(a.before)}] after=[${SoFile.hex(a.after)}]" }}）")
+                        }
+                    }
+
                     val schemeText = o["scheme"].text() ?: "v1+v2+v3"
                     val scheme = ApkSigner.SignatureScheme.parse(schemeText)
 
@@ -637,6 +666,10 @@ object ApkTools {
                         appendLine("大小: ${result.outSize} bytes, 条目: ${result.entryCount}")
                         appendLine("签名: ${scheme.label} (v1=${result.signedV1} v2=${result.signedV2} v3=${result.signedV3})")
                         appendLine("替换 ${replacements.size} 个条目, 删除 ${removed.size} 个条目")
+                        if (soPatchSummary.isNotEmpty()) {
+                            appendLine("SO 补丁:")
+                            for (line in soPatchSummary) appendLine("  $line")
+                        }
                     }.trimEnd()
                 }.getOrElse { "[apk_build] ${it.javaClass.simpleName}: ${it.message.orEmpty().take(300)}" }
                 listOf(UIMessagePart.Text(out))

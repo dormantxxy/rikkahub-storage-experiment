@@ -354,7 +354,7 @@ private fun AssistantLocalToolContent(
             toolItemRaw(option = LocalToolOption.Logcat, icon = HugeIcons.Code, title = "日志读取", description = if (hasPrivilege) "读取系统与应用日志" else "需要高级权限", enabled = hasPrivilege)
             toolItemRaw(option = LocalToolOption.AppManager, icon = HugeIcons.SmartPhone01, title = "应用管理", description = if (hasPrivilege) "列出 / 启动 / 停止应用，提取 APK" else "需要高级权限", enabled = hasPrivilege)
             // APK 逆向：纯 Kotlin 实现（DEX/AXML/ARSC 解析 + V1/V2/V3 签名），不依赖 root 与命令行，故不受 hasPrivilege 限制
-            toolItemRaw(option = LocalToolOption.ApkReverse, icon = HugeIcons.Package, title = "APK 逆向", description = "打开 / 检查 / 反汇编 / 重建签名（纯本地，无需 root）")
+            toolItemRaw(option = LocalToolOption.ApkReverse, icon = HugeIcons.Package, title = "APK 逆向", description = "APK 打开 / 检查 / Smali 反汇编 / 重建签名，.so ELF 解析 / 反汇编 / 字节补丁（纯本地，无需 root）")
             // 设备命令审批：与工具列表同风格，默认关闭
             switchItem(
                 checked = assistant.deviceShellApproval,

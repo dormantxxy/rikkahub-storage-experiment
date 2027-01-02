@@ -53,14 +53,24 @@
 | `gh_releases` | Release 管理与资产上传/替换/下载到指定目录 |
 | `gh_search` / `gh_push` / `gh_cache` | 搜索、一次提交多文件（含二进制与删除）、按行段读落盘缓存 |
 
-## 🔧 APK 逆向
+## 🔧 APK / SO 逆向
 
 纯 Kotlin 实现，不依赖 apktool / cli / root。开关：助手 → 本地工具 → APK 逆向。
 
 - `apk_open`：包名、版本、签名方案、条目数、DEX / 资源概况
 - `apk_inspect`：类名列表（支持 prefix 过滤与分页）、类/方法搜索、DEX 字符串、资源、可读 Manifest、单条目读取
 - `apk_smali`：指定类反汇编为 Smali，支持按 prefix 批量
-- `apk_build`：按 edits 替换/删除条目后重新签名（v1 / v2 / v3 及其组合）
+- `apk_build`：按 edits 替换/删除条目、smali_edits 改 DEX、so_patches 改 APK 内 .so 字节，然后重新签名（v1 / v2 / v3 及其组合）
+
+### SO（ELF）逆向
+
+路线：ELF 解析定位 → 汇编确认验证点 → 字节 patch → APK 重打包重签 → 安装验证。
+
+- `so_open`：解析 .so（或列出 APK 内的 .so）：ELF 位数/类型、机器/ABI、buildId、SONAME/NEEDED、导出/导入统计、JNI_OnLoad、init_array、androidApi；节头被抹掉的加固库走 PT_DYNAMIC 回退解析
+- `so_inspect`：exports / imports / symbols / sections / segments / strings，支持 query 过滤与 offset/limit 分页
+- `so_disasm`：按 symbol / vaddr / offset 反汇编，AArch64（ARMv8.0 基线 + NEON：三同/三异/按元素/移位/取模立即数/结构访存/复制等）、ARM32 整数指令与 Thumb；A32 的 VFP/NEON 与 x86/x86_64 不反汇编（保留原字节 `.inst`），绝不误译
+- `so_patch`：按 offset / vaddr / symbol(+delta) 打字节补丁，可带 expect 原字节校验；任一补丁失败整批不生效，输出到新文件
+- `apk_build` 的 `so_patches`：对 APK 内 `lib/**/*.so` 应用补丁后与其它修改一起重打包、重签名
 
 性能上做了按需解压条目、DEX 索引懒缓存、流式分页、后台低优先级线程，避免解析大 APK 时卡 UI。
 

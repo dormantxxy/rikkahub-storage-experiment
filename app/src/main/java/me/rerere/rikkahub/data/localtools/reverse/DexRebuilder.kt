@@ -146,6 +146,7 @@ object DexRebuilder {
         fun mapT(i: Int) = tIdx[dex.type(i)] ?: 0
         fun mapF(i: Int): Int { val f = dex.field(i); return fIdx["${f.owner}|${f.name}|${f.type}"] ?: 0 }
         fun mapM(i: Int): Int { val m = dex.method(i); return mIdx["${m.owner}|${m.name}|${m.proto.returnType}|${m.proto.params.joinToString(",")}"] ?: 0 }
+        fun mapP(i: Int): Int { val pr = dex.proto(i); return pIdx[PKey(pr.returnType, pr.params).key()] ?: 0 }
 
         val classDescs = LinkedHashSet<String>()
         dex.listDescriptors().forEach { classDescs.add(it) }
@@ -234,11 +235,10 @@ object DexRebuilder {
             when (tc) {
                 0x00, 0x02, 0x04, 0x06 -> minEnc(tc, if (size < 8) ((raw shl (64 - size * 8)) shr (64 - size * 8)) else raw, false)
                 0x03 -> minEnc(tc, raw and 0xFFFF, true)
-                // FLOAT/DOUBLE 的 encoded_value 位模式就是原样存的（读取端 readEncodedValue 也没移位）。
-                // 原来这里做 shl((8-size)*8) 把值左移补高位，导致 0x1 被写成 0x100000000000000，
-                // 空改动重编都能把 DoubleCompanionObject.MIN_VALUE 改坏。
-                0x10 -> minEnc(tc, raw and 0xFFFFFFFFL, true)
-                0x11 -> minEnc(tc, raw, true)
+                // FLOAT/DOUBLE 是「右零扩展」存的：raw 是去掉低位零字节后的值，先左移还原成完整
+                // 32/64 位位模式，再交给 minEnc 按最短字节写回（minEnc 会把低位零字节再削掉）。
+                0x10 -> minEnc(tc, (raw shl ((4 - size) * 8)).toInt().toLong() and 0xFFFFFFFFL, true)
+                0x11 -> minEnc(tc, raw shl ((8 - size) * 8), true)
                 0x17 -> minEnc(tc, mapS(raw.toInt()).toLong(), true)
                 0x18 -> minEnc(tc, mapT(raw.toInt()).toLong(), true)
                 0x19, 0x1B -> minEnc(tc, mapF(raw.toInt()).toLong(), true)
@@ -303,6 +303,8 @@ object DexRebuilder {
                     // 也用于 instance-of(0x20)/new-array(0x23)（type_idx），不能一刀切 mapF。
                     "22c" -> u[p + 1] = if (op in 0x52..0x6d) mapF(u[p + 1]) else mapT(u[p + 1])
                     "35c", "3rc" -> { if (op == 0x24 || op == 0x25) u[p + 1] = mapT(u[p + 1]) else if (op in 0x6e..0x78) u[p + 1] = mapM(u[p + 1]) }
+                    // invoke-polymorphic(0xfa 45cc / 0xfb 4rcc)：unit1=method_idx，unit3=proto_idx
+                    "45cc", "4rcc" -> { u[p + 1] = mapM(u[p + 1]); u[p + 3] = mapP(u[p + 3] and 0xFFFF) and 0xFFFF }
                 }
                 p += info?.width ?: 1
             }
@@ -611,8 +613,9 @@ object DexRebuilder {
         }
         for (i in 0 until nClass) {
             val desc = sortedClasses[i]
-            val m = metas[desc] ?: run {
-                // 改动的类必须有 ClsMeta，否则 class_def 会写出全 0（装上去才崩，很难定位）
+            val m = metas[desc]
+            // 改动的类必须有 ClsMeta，否则 class_def 会写出全 0（装上去才崩，很难定位）
+            if (m == null) {
                 if (desc in mods.keys) throw IllegalStateException("改动的类 $desc 没有生成 ClsMeta")
                 continue
             }
@@ -658,11 +661,133 @@ object DexRebuilder {
         if (stored != ad.value.toInt()) throw IllegalStateException("Adler32 校验和不符（存 $stored 算 ${ad.value.toInt()}）")
         // 每个改动过的类必须能在新 dex 里找到（新增类也一样）
         for (desc in modified) {
-            if (d.classIndexByDescriptor(desc) < 0) {
+            val ci = d.classIndexByDescriptor(desc)
+            if (ci < 0) {
                 throw IllegalStateException("改动的类在新 dex 里找不到：$desc（总类数 ${d.classDefsSize}）")
+            }
+            val k = d.getClass(ci)
+            for (m in k.directMethods) verifyMethodCode(d, m, desc)
+            for (m in k.virtualMethods) verifyMethodCode(d, m, desc)
+        }
+    }
+
+    /**
+     * 指令级自检：按 opcode 宽度逐条走完指令流，验证：
+     * - opcode 合法、指令不越界、payload 结构不越界；
+     * - 所有分支/跳转目标落在指令起点上；
+     * - switch / fill-array-data 引用的 payload 类型正确，switch case 目标（相对 switch 指令地址）落在指令起点上；
+     * - try 区间与 handler 地址合法。
+     */
+    private fun verifyMethodCode(d: DexFile, m: DexFile.Method, clsDesc: String) {
+        val c = m.code ?: return
+        val u = c.units
+        val mName = runCatching { d.method(m.methodIdx).let { "${it.owner}->${it.name}${it.proto.sig()}" } }.getOrElse { "methodIdx=${m.methodIdx}" }
+        val where = "$clsDesc::$mName"
+        if (u.isEmpty()) throw IllegalStateException("空指令数组：$where")
+        val starts = HashSet<Int>()
+        val branches = ArrayList<Int>()
+        val payloadRefs = ArrayList<Triple<Int, Int, Int>>() // (insnAddr, payloadAddr, expectedKind)
+        val switchPayloadToInsn = HashMap<Int, Int>()
+        var p = 0
+        while (p < u.size) {
+            starts.add(p)
+            val unit = u[p]
+            val op = unit and 0xFF
+            var width: Int
+            if (op == 0 && (unit == 0x0100 || unit == 0x0200 || unit == 0x0300)) {
+                when (unit) {
+                    0x0100 -> {
+                        if (p + 2 > u.size) throw IllegalStateException("packed-switch-payload 越界：$where @$p")
+                        val size = u[p + 1]
+                        if (size < 0) throw IllegalStateException("packed-switch-payload size 为负：$where @$p")
+                        width = 4 + size * 2
+                    }
+                    0x0200 -> {
+                        if (p + 2 > u.size) throw IllegalStateException("sparse-switch-payload 越界：$where @$p")
+                        val size = u[p + 1]
+                        if (size < 0) throw IllegalStateException("sparse-switch-payload size 为负：$where @$p")
+                        width = 2 + size * 4
+                    }
+                    else -> {
+                        if (p + 4 > u.size) throw IllegalStateException("fill-array-data-payload 越界：$where @$p")
+                        val ew = u[p + 1]
+                        val sz = u[p + 2] or (u[p + 3] shl 16)
+                        width = 4 + (ew * sz + 1) / 2
+                    }
+                }
+            } else {
+                val meta = OpCodes.BY_CODE[op]
+                    ?: throw IllegalStateException("未知 opcode 0x%02x：%s @%d".format(op, where, p))
+                width = meta.width
+            }
+            if (width <= 0 || p + width > u.size) {
+                throw IllegalStateException("指令越界：%s @%d op=0x%02x width=%d 总长=%d".format(where, p, op, width, u.size))
+            }
+            if (op != 0 || unit >= 0x100) {
+                // 分支/跳转目标
+                val fmt = OpCodes.BY_CODE[op]?.fmt
+                when (fmt) {
+                    "10t" -> branches.add(p + (unit shr 8).toByte().toInt())
+                    "20t", "21t", "22t" -> branches.add(p + u[p + 1].toShort().toInt())
+                    "30t", "31t" -> {
+                        val off = u[p + 1] or (u[p + 2] shl 16)
+                        val tgt = p + off
+                        branches.add(tgt)
+                        when (op) {
+                            0x26 -> payloadRefs.add(Triple(p, tgt, 0x0300))
+                            0x2b -> { payloadRefs.add(Triple(p, tgt, 0x0100)); switchPayloadToInsn.putIfAbsent(tgt, p) }
+                            0x2c -> { payloadRefs.add(Triple(p, tgt, 0x0200)); switchPayloadToInsn.putIfAbsent(tgt, p) }
+                        }
+                    }
+                }
+            }
+            p += width
+        }
+        // 分支目标必须落在指令起点上；32 位 offset 的 payload 目标按起始地址对齐检查
+        for (t in branches) {
+            if (t !in starts) throw IllegalStateException("跳转目标 0x${t.toString(16)} 不在指令起点上：$where")
+        }
+        for ((ia, pa, kind) in payloadRefs) {
+            if (pa < 0 || pa >= u.size) throw IllegalStateException("payload 地址 0x${pa.toString(16)} 越界（来自 @0x${ia.toString(16)}）：$where")
+            if (u[pa] != kind) throw IllegalStateException("payload 类型不对：@0x${ia.toString(16)} 指向 0x%04x（期望 0x%04x）：%s".format(u[pa], kind, where))
+        }
+        // switch payload 的 case 目标：DEX 规范里是相对「switch 指令地址」的偏移
+        for ((payloadAddr, swAddr) in switchPayloadToInsn) {
+            val kind = u[payloadAddr]
+            if (kind == 0x0100) {
+                val size = u[payloadAddr + 1]
+                for (k in 0 until size) {
+                    val off = i32At(u, payloadAddr + 4 + k * 2)
+                    val tgt = swAddr + off
+                    if (tgt !in starts) throw IllegalStateException("packed-switch case[$k] 目标 0x${tgt.toString(16)} 不在指令起点（switch@0x${swAddr.toString(16)}）：$where")
+                }
+            } else if (kind == 0x0200) {
+                val size = u[payloadAddr + 1]
+                for (k in 0 until size) {
+                    val off = i32At(u, payloadAddr + 2 + k * 4 + 2)
+                    val tgt = swAddr + off
+                    if (tgt !in starts) throw IllegalStateException("sparse-switch case[$k] 目标 0x${tgt.toString(16)} 不在指令起点（switch@0x${swAddr.toString(16)}）：$where")
+                }
+            }
+        }
+        // try 区间与 handler
+        for (tr in c.tries) {
+            if (tr.start < 0 || tr.count <= 0 || tr.start + tr.count > u.size) {
+                throw IllegalStateException("try 区间非法 [${tr.start}, +${tr.count})（总长 ${u.size}）：$where")
+            }
+            if (tr.handlerIdx < 0 || tr.handlerIdx >= c.handlers.size) {
+                throw IllegalStateException("try 的 handlerIdx=${tr.handlerIdx} 越界（handlers=${c.handlers.size}）：$where")
+            }
+        }
+        for (h in c.handlers) {
+            if (h.addr !in starts) throw IllegalStateException("handler 地址 0x${h.addr.toString(16)} 不在指令起点：$where")
+            if (h.typeIdx != -1 && (h.typeIdx < 0 || h.typeIdx >= d.typeIdsSize)) {
+                throw IllegalStateException("handler typeIdx=${h.typeIdx} 越界（typeIds=${d.typeIdsSize}）：$where")
             }
         }
     }
+
+    private fun i32At(u: IntArray, i: Int): Int = u[i] or (u[i + 1] shl 16)
 
     private fun remapIdxByOp(op: Int, old: Int, s: (Int) -> Int, t: (Int) -> Int, f: (Int) -> Int, m: (Int) -> Int): Int = when {
         op == 0x1a || op == 0x1b -> s(old)

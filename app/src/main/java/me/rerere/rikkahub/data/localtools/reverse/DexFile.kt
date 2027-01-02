@@ -390,10 +390,11 @@ class DexFile(val data: ByteArray) {
             0x02, 0x04 -> intToHex(s().toInt()) to o
             0x03 -> shortToHex(s().toInt()) to o
             0x06 -> longToHex(s()) to o
-            // encoded_value 的 FLOAT/DOUBLE 位模式是「右对齐、零扩展到 32/64 位」，
-            // 读取时不能左移。原代码 shl (32-size*8) 把 0x1 放大成 0x1000000 / 0x100000000000000。
-            0x10 -> { val raw = u().toInt(); "0x" + Integer.toHexString(raw).uppercase() to o }
-            0x11 -> { val raw = u(); "0x" + java.lang.Long.toHexString(raw).uppercase() to o }
+            // encoded_value 的 FLOAT/DOUBLE 位模式是「右零扩展」：低位的零字节被去掉（老代码 u() 读出的是
+            // 移位后的值），读取时必须左移补回。1.0f=0x3F800000 在 dex 里只占 2 字节 0x3F80；不左移
+            // 会把 1.0f 读成 2.3e-41，经 apk_smali 回填后把静态常量写坏。
+            0x10 -> { val raw = (u() shl ((4 - size) * 8)).toInt(); "0x" + Integer.toHexString(raw).uppercase() to o }
+            0x11 -> { val raw = u() shl ((8 - size) * 8); "0x" + java.lang.Long.toHexString(raw).uppercase() to o }
             0x17 -> esc(str(u().toInt())) to o
             0x18 -> type(u().toInt()) to o
             0x19 -> field(u().toInt()).smali() to o
@@ -588,6 +589,10 @@ class DexFile(val data: ByteArray) {
             labelAddrs.add(t.start + t.count)
             for (h in c.handlers) if (h.addr < u.size) labelAddrs.add(h.addr)
         }
+        // switch payload 地址 -> 引用它的 switch 指令地址。
+        // DEX 规范：packed-switch/sparse-switch payload 里的 case 偏移是相对「switch 指令地址」，
+        // 不是相对 payload 自身地址（之前按 payload 地址算，重打包后所有 case 跳转到错位地址，设备上必崩）。
+        val payloadToSwitch = HashMap<Int, Int>()
         var p = 0
         while (p < u.size) {
             val u0 = u[p]
@@ -608,9 +613,40 @@ class DexFile(val data: ByteArray) {
                 "20t", "21t" -> labelAddrs.add(p + u.getOrElse(p + 1) { 0 }.toShort().toInt())
                 "22t" -> labelAddrs.add(p + u.getOrElse(p + 1) { 0 }.toShort().toInt())
                 "30t" -> labelAddrs.add(p + (u.getOrElse(p + 1) { 0 } and 0xFFFF) + (u.getOrElse(p + 2) { 0 } shl 16))
-                "31t" -> labelAddrs.add(p + (u.getOrElse(p + 1) { 0 } and 0xFFFF) + (u.getOrElse(p + 2) { 0 } shl 16))
+                "31t" -> {
+                    val t = p + (u.getOrElse(p + 1) { 0 } and 0xFFFF) + (u.getOrElse(p + 2) { 0 } shl 16)
+                    labelAddrs.add(t)
+                    if (op == 0x2b || op == 0x2c) {
+                        if (t in u.indices && t + 1 < u.size) payloadToSwitch.putIfAbsent(t, p)
+                    }
+                }
             }
             p += info?.width ?: 1
+        }
+        // switch payload 的 case 目标也要有标签（baksmali 风格 :pswitch_<addr> / :sswitch_<addr>），
+        // 同时把目标地址加进 labelAddrs，反汇编结果才能被标准 smali 工具重新汇编
+        val psTargets = HashSet<Int>()
+        val ssTargets = HashSet<Int>()
+        for ((pp, sw) in payloadToSwitch) {
+            if (pp + 1 >= u.size) continue
+            val ident = u[pp] shr 8
+            if (ident == 1) {
+                val sz = u[pp + 1]
+                for (k in 0 until sz) {
+                    val idx = pp + 4 + k * 2
+                    if (idx + 1 >= u.size) break
+                    val off = (u[idx] and 0xFFFF) or (u[idx + 1] shl 16)
+                    labelAddrs.add(sw + off); psTargets.add(sw + off)
+                }
+            } else if (ident == 2) {
+                val sz = u[pp + 1]
+                for (k in 0 until sz) {
+                    val idx = pp + 2 + sz * 4 + k * 2
+                    if (idx + 1 >= u.size) break
+                    val off = (u[idx] and 0xFFFF) or (u[idx + 1] shl 16)
+                    labelAddrs.add(sw + off); ssTargets.add(sw + off)
+                }
+            }
         }
 
         fun lname(addr: Int) = ":l$addr"
@@ -634,17 +670,19 @@ class DexFile(val data: ByteArray) {
                     1 -> {
                         val sz = u[p + 1]
                         val firstKey = (u[p + 2] and 0xFFFF) or (u[p + 3] shl 16)
+                        val base = payloadToSwitch[p] ?: p
                         sb.append("    :l").append(p).append('\n')
                         sb.append("    :packed_switch_").append(p).append('\n')
                         sb.append("    .packed-switch ").append(shortToHex(firstKey)).append('\n')
                         for (k in 0 until sz) {
                             val off = (u[p + 4 + k * 2] and 0xFFFF) or (u[p + 5 + k * 2] shl 16)
-                            sb.append("        :pswitch_").append(p + off).append('\n')
+                            sb.append("        :pswitch_").append(base + off).append('\n')
                         }
                         sb.append("    .end packed-switch\n")
                     }
                     2 -> {
                         val sz = u[p + 1]
+                        val base = payloadToSwitch[p] ?: p
                         sb.append("    :l").append(p).append('\n')
                         sb.append("    :sparse_switch_").append(p).append('\n')
                         sb.append("    .sparse-switch\n")
@@ -652,7 +690,7 @@ class DexFile(val data: ByteArray) {
                             val key = (u[p + 2 + k * 2] and 0xFFFF) or (u[p + 3 + k * 2] shl 16)
                             val tp = p + 2 + sz * 2 + k * 2
                             val off = (u[tp] and 0xFFFF) or (u[tp + 1] shl 16)
-                            sb.append("        ").append(shortToHex(key)).append(" -> :sswitch_").append(p + off).append('\n')
+                            sb.append("        ").append(shortToHex(key)).append(" -> :sswitch_").append(base + off).append('\n')
                         }
                         sb.append("    .end sparse-switch\n")
                     }
@@ -695,6 +733,8 @@ class DexFile(val data: ByteArray) {
             if (labelAddrs.contains(p) && !isPayloadAddr(u, labelAddrs, p)) {
                 // try_start 特殊标签与非 try 标签可并存，为简单稳定统一用 :l<addr>
                 sb.append("    :l").append(p).append('\n')
+                if (p in psTargets) sb.append("    :pswitch_").append(p).append('\n')
+                if (p in ssTargets) sb.append("    :sswitch_").append(p).append('\n')
             }
 
             val rA8 = u0 shr 8
@@ -761,13 +801,14 @@ class DexFile(val data: ByteArray) {
                         val r = when (i) { 0 -> w2 and 0xF; 1 -> (w2 shr 4) and 0xF; 2 -> (w2 shr 8) and 0xF; 3 -> (w2 shr 12) and 0xF; else -> g }
                         rs.add("v$r")
                     }
-                    "${info.name} {${rs.joinToString(", ")}}, ${refString(op, w1)}, ${type(u.getOrElse(p + 3) { 0 })}"
+                    // 第 4 个 unit 是 proto_idx（不是 type_idx）：smali 语法要求写调用点原型 `(II)Ljava/lang/Object;`
+                    "${info.name} {${rs.joinToString(", ")}}, ${refString(op, w1)}, ${proto(u.getOrElse(p + 3) { 0 }).sig()}"
                 }
                 "4rcc" -> {
                     val cnt = rA8
                     val start = w2
                     val range = if (cnt == 0) "" else if (cnt == 1) "v$start" else "v$start .. v${start + cnt - 1}"
-                    "${info.name} {$range}, ${refString(op, w1)}, ${type(u.getOrElse(p + 3) { 0 })}"
+                    "${info.name} {$range}, ${refString(op, w1)}, ${proto(u.getOrElse(p + 3) { 0 }).sig()}"
                 }
                 else -> "nop # unknown_op_${op.toString(16)}_${u0.toString(16)}"
             }
@@ -801,7 +842,7 @@ class DexFile(val data: ByteArray) {
     private fun refString(op: Int, idx: Int): String = when {
         op == 0x1a || op == 0x1b -> esc(str(idx))
         op in 0x52..0x6d || (op in 0xe3..0xe9) -> field(idx).smali()
-        op in 0x6e..0x78 -> method(idx).smali()
+        op in 0x6e..0x78 || op == 0xfa || op == 0xfb -> method(idx).smali()
         op == 0xfc || op == 0xfd -> {
             val pr = proto(idx)
             pr.sig() // invoke-custom 引用 call_site，第二参数是 proto（Dex custom 格式 35c 引用 method 池? 官方 invoke-custom 是 method@ 或 proto@ 需区分；反编译保底）

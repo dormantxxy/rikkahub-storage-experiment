@@ -374,8 +374,9 @@ object ApkSigner {
         val v3SignedData = ByteArrayOutputStream().also { o ->
             lp(o, digestsSeq)
             lp(o, certsSeq)
-            w32(o, 1)                     // minSDK：不高于任何设备，避免低于 28 的机型拒装 v3
-            // TODO[待电脑端核对]: 需用 apksigner verify --verbose 与 Android 7/8/9 真机安装验证 v3 minSdk=1
+            // minSDK 必须 >= 24（SHA256-RSA 在 v3 校验算法表里的最低支持版本），官方 apksigner 用 28；
+            // 写成 1 会被 apksig 判 V3_SIG_NO_SUPPORTED_SIGNATURES。Android <28 本来就不读 v3 块，走 v2/v1。
+            w32(o, 28)                    // minSDK
             w32(o, Int.MAX_VALUE)         // maxSDK
             lp(o, ByteArray(0))
         }.toByteArray()
@@ -403,7 +404,7 @@ object ApkSigner {
         }.toByteArray()
         fun signerBlockV3(signedData: ByteArray, sigs: ByteArray): ByteArray = ByteArrayOutputStream().also { v ->
             lp(v, signedData)
-            w32(v, 1)
+            w32(v, 28)
             w32(v, Int.MAX_VALUE)
             lp(v, sigs)
             lp(v, pubKeyBytes)

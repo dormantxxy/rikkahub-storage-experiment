@@ -170,7 +170,8 @@ class LocalTools(
         // APK 逆向工具：纯 Kotlin，无需 root/Shizuku/cli（Rootfs/SSH 工作区下也可用）
         if (options.contains(LocalToolOption.ApkReverse)) {
             tools.addAll(
-                me.rerere.rikkahub.data.localtools.reverse.ApkTools.createTools(context) { dir }
+                me.rerere.rikkahub.data.localtools.reverse.ApkTools.createTools(context) { dir } +
+                    me.rerere.rikkahub.data.localtools.reverse.SoTools.createTools(context) { dir }
             )
         }
         // GitHub 内置工具：开关开启且已配置 Token 时注册（纯网络能力，Rootfs/SSH 工作区下也可用）

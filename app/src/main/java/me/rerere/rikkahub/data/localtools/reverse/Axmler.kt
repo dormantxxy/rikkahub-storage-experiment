@@ -406,7 +406,10 @@ object Axmler {
                     // 非字符串类型的值不进池（引用 0x7f..、布尔 true/false、整数都不进）。
                     // 判断依据看值本身：原文件里这些值本来就不在池里。
                     val v = a.value.trim()
-                    val isStringVal = !(v == "true" || v == "false" || v == "TRUE" || v == "FALSE" ||
+                    // 原类型明确是 TYPE_STRING 的值无条件入池（哪怕长得像 true/0x..），
+                    // 否则 encodeAttrValue 的 TYPE_STRING 分支会拿到 poolMap[t]==null 写出 -1 索引。
+                    val isStringVal = attrTypes[a.name] == TYPE_STRING ||
+                        !(v == "true" || v == "false" || v == "TRUE" || v == "FALSE" ||
                         v.startsWith("0x") || v.startsWith("0X") || v.startsWith("?") || v.startsWith("#") ||
                         v.startsWith("@") || (v.toDoubleOrNull() != null && (v.contains('.') || v.startsWith("-"))))
                     if (isStringVal) pool(a.value)
@@ -547,8 +550,9 @@ object Axmler {
                     if (u != null) return Triple(TYPE_ATTRIBUTE, u, -1)
                 }
                 TYPE_STRING -> {
-                    val idx = poolMap[t] ?: -1
-                    return Triple(TYPE_STRING, idx, idx)
+                    val idx = poolMap[t]
+                    // 兜底：池里没有就落到下面按值猜（仍按字符串编码），绝不写 -1 索引
+                    if (idx != null) return Triple(TYPE_STRING, idx, idx)
                 }
                 TYPE_FLOAT -> {
                     val f = t.toFloatOrNull() ?: if (t.startsWith("0x")) java.lang.Float.intBitsToFloat(t.substring(2).toULongOrNull(16)?.toInt() ?: 0) else null

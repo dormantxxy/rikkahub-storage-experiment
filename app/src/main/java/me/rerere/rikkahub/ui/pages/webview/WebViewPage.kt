@@ -7,6 +7,7 @@ import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.Refresh01
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,7 +22,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,16 +33,19 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import me.rerere.hugeicons.stroke.MoreVertical
@@ -89,8 +96,18 @@ fun WebViewPage(url: String, contentId: String) {
     var showDropdown by remember { mutableStateOf(false) }
     var showUaDialog by remember { mutableStateOf(false) }
     var showConsoleSheet by remember { mutableStateOf(false) }
-    var address by remember { mutableStateOf(url.ifBlank { WebAutomationStore.currentUrlState.orEmpty() }) }
+    var address by remember(managed) { mutableStateOf(url.ifBlank { WebAutomationStore.currentUrlState.orEmpty() }) }
+    LaunchedEffect(managed, WebAutomationStore.currentUrlState) {
+        if (managed && address.isBlank()) address = WebAutomationStore.currentUrlState.orEmpty()
+    }
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+
+    fun loadAddress() {
+        val u = resolveAddressInput(address)
+        if (u.isBlank()) return
+        address = u
+        if (managed) WebAutomationStore.attach(context).loadUrl(u)
+    }
 
     BackHandler(if (managed) WebAutomationStore.canGoBackState else state.canGoBack) {
         if (managed) WebAutomationStore.attach(context).goBack() else state.goBack()
@@ -100,14 +117,33 @@ fun WebViewPage(url: String, contentId: String) {
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = (if (managed) WebAutomationStore.pageTitleState else state.pageTitle)
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: (if (managed) WebAutomationStore.currentUrlState else state.currentUrl)
-                            ?: "",
-                        maxLines = 1,
-                        style = MaterialTheme.typography.titleSmall
-                    )
+                    if (managed) {
+                        OutlinedTextField(
+                            value = address,
+                            onValueChange = { address = it },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = MaterialTheme.typography.titleSmall,
+                            placeholder = {
+                                Text("输入网址或搜索", style = MaterialTheme.typography.titleSmall)
+                            },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedBorderColor = Color.Transparent,
+                                unfocusedBorderColor = Color.Transparent,
+                            ),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = { loadAddress() }),
+                        )
+                    } else {
+                        Text(
+                            text = state.pageTitle ?: state.currentUrl ?: "",
+                            maxLines = 1,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
                 },
                 navigationIcon = {
                     BackButton()
@@ -174,29 +210,6 @@ fun WebViewPage(url: String, contentId: String) {
                 .padding(padding)
         ) {
             if (managed) {
-                // 地址栏（仅托管浏览器页显示）
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = address,
-                        onValueChange = { address = it },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        label = { Text("URL") },
-                    )
-                    TextButton(onClick = {
-                        var u = address.trim()
-                        if (u.isNotBlank()) {
-                            if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) u = "https://$u"
-                            address = u
-                            WebAutomationStore.attach(context).loadUrl(u)
-                        }
-                    }) { Text("Go") }
-                }
                 // attach 后台托管的同一个 WebView；退出只 detach 不 destroy
                 AndroidView(
                     factory = { ctx ->
@@ -204,7 +217,7 @@ fun WebViewPage(url: String, contentId: String) {
                         if (url.isNotBlank() && wv.url.isNullOrBlank()) wv.loadUrl(url)
                         wv
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
                     onRelease = { wv -> WebAutomationStore.detach(wv) },
                 )
             } else {
@@ -270,6 +283,26 @@ fun WebViewPage(url: String, contentId: String) {
             }
         }
     }
+}
+
+/**
+ * 输入是网址就直达，否则按必应搜索。
+ * 判定依据：带 scheme、localhost、或形如 domain.tld 的合法主机名（含可选端口/路径）。
+ */
+private fun resolveAddressInput(raw: String): String {
+    val input = raw.trim()
+    if (input.isEmpty()) return ""
+    if (input.startsWith("http://", true) || input.startsWith("https://", true)) return input
+    val hostPart = input.substringBefore('/').substringBefore('?').substringBefore('#')
+    val host = hostPart.substringBefore(':')
+    val portOk = hostPart.contains(':').not() ||
+        hostPart.substringAfter(':').toIntOrNull()?.let { it in 1..65535 } == true
+    val isUrl = portOk && (
+        host.equals("localhost", true) ||
+            Regex("^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$").matches(host)
+    )
+    return if (isUrl) "https://$input" else "https://www.bing.com/search?q=" +
+        java.net.URLEncoder.encode(input, "UTF-8")
 }
 
 @Composable

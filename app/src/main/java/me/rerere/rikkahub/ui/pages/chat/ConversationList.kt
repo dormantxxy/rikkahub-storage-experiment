@@ -29,6 +29,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -364,6 +367,7 @@ private fun ConversationItem(
     var showDropdownMenu by remember {
         mutableStateOf(false)
     }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val dismissScope = rememberCoroutineScope()
     val dismissState = rememberSwipeToDismissBoxState(
         initialValue = SwipeToDismissBoxValue.Settled,
@@ -371,11 +375,44 @@ private fun ConversationItem(
         confirmValueChange = { it != SwipeToDismissBoxValue.StartToEnd },
         positionalThreshold = { totalDistance -> totalDistance * 0.4f },
     )
-    // 滑动删除：滑到阈值松手后直接删除，不弹确认框
+    // 滑动删除保留原有确认框；长按菜单里的删除直接执行
     LaunchedEffect(dismissState.settledValue) {
         if (dismissState.settledValue == SwipeToDismissBoxValue.EndToStart) {
-            onDelete(conversation)
+            showDeleteConfirm = true
         }
+    }
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = {
+                showDeleteConfirm = false
+                dismissScope.launch { dismissState.snapTo(SwipeToDismissBoxValue.Settled) }
+            },
+            title = { Text(stringResource(R.string.delete_chat_confirm_title)) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDelete(conversation)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text(stringResource(R.string.common_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        dismissScope.launch { dismissState.snapTo(SwipeToDismissBoxValue.Settled) }
+                    }
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
     }
     SwipeToDismissBox(
         state = dismissState,

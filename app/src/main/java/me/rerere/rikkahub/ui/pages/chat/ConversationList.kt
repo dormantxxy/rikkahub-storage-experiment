@@ -85,7 +85,8 @@ sealed class ConversationListItem {
     ) : ConversationListItem()
     data object PinnedHeader : ConversationListItem()
     data class Item(
-        val conversation: Conversation
+        val conversation: Conversation,
+        val groupKey: String = "",
     ) : ConversationListItem()
 }
 
@@ -112,7 +113,11 @@ fun Context.conversationDateLabel(date: LocalDate): String {
 fun PagingData<Conversation>.withConversationHeaders(
     sortOrder: ConversationSortOrder,
     dateLabel: (LocalDate) -> String,
-): PagingData<ConversationListItem> = map { ConversationListItem.Item(it) }
+): PagingData<ConversationListItem> = map { conversation ->
+    val groupKey = if (conversation.isPinned) COLLAPSED_PINNED_KEY
+        else "date_${sortOrder}_${conversation.sortDate(sortOrder)}"
+    ConversationListItem.Item(conversation, groupKey)
+}
     .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
         when {
             after == null -> null
@@ -156,6 +161,11 @@ fun ColumnScope.ConversationList(
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {}
 ) {
+    // 折叠只隐藏组内会话项，日期/置顶标题行始终保留，点击即可展开
+    val visibleIndices = (0 until conversations.itemCount).filter { idx ->
+        val item = conversations.peek(idx)
+        item !is ConversationListItem.Item || item.groupKey !in collapsedGroups
+    }
     var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
     // 列表顶部若放了 header，会话项在 LazyColumn 中的位置要往后挪一位
     val headerCount = if (header != null) 1 else 0
@@ -206,16 +216,19 @@ fun ColumnScope.ConversationList(
         }
 
         items(
-            count = conversations.itemCount,
-            key = conversations.itemKey { item ->
-                when (item) {
+            count = visibleIndices.size,
+            key = { i ->
+                val index = visibleIndices[i]
+                when (val item = conversations.peek(index)) {
                     // key 带上排序方式，避免切换排序后列表锚定到另一种排序下的同日期分组而发生跳动
                     is ConversationListItem.DateHeader -> "date_${item.sortOrder}_${item.date}"
                     is ConversationListItem.PinnedHeader -> "pinned_header"
                     is ConversationListItem.Item -> item.conversation.id.toString()
+                    null -> "placeholder_$index"
                 }
             }
-        ) { index ->
+        ) { i ->
+            val index = visibleIndices[i]
             when (val item = conversations[index]) {
                 is ConversationListItem.DateHeader -> {
                     DateHeaderItem(
@@ -472,6 +485,19 @@ private fun ConversationItem(
 
                 DropdownMenuItem(
                     text = {
+                        Text(stringResource(id = R.string.chat_page_rename_title))
+                    },
+                    onClick = {
+                        onRenameTitle(conversation)
+                        showDropdownMenu = false
+                    },
+                    leadingIcon = {
+                        Icon(HugeIcons.PencilEdit01, null)
+                    }
+                )
+
+                DropdownMenuItem(
+                    text = {
                         Text(stringResource(R.string.chat_page_move_to_assistant))
                     },
                     onClick = {
@@ -493,19 +519,6 @@ private fun ConversationItem(
                     },
                     leadingIcon = {
                         Icon(HugeIcons.Folder01, null)
-                    }
-                )
-
-                DropdownMenuItem(
-                    text = {
-                        Text(stringResource(id = R.string.chat_page_rename))
-                    },
-                    onClick = {
-                        onRenameTitle(conversation)
-                        showDropdownMenu = false
-                    },
-                    leadingIcon = {
-                        Icon(HugeIcons.PencilEdit01, null)
                     }
                 )
 

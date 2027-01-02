@@ -6,7 +6,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
-import androidx.paging.filter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,7 +23,6 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -40,12 +38,6 @@ const val COLLAPSED_PINNED_KEY = "pinned"
 
 private fun readCollapsedGroups(context: Application): Set<String> =
     context.readStringPreference(COLLAPSED_GROUPS_PREF_KEY, "")?.split('|')?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
-
-/** 会话所属分组 key：置顶优先，其余按日期分组。 */
-private fun conversationGroupKey(conversation: Conversation, sortOrder: ConversationSortOrder): String =
-    if (conversation.isPinned) COLLAPSED_PINNED_KEY else "date_${sortOrder}_${conversation.sortDate(sortOrder)}"
-
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 class ChatDrawerVM(
     private val context: Application,
@@ -94,20 +86,17 @@ class ChatDrawerVM(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val conversations: Flow<PagingData<ConversationListItem>> =
-        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow, collapsedGroups) { assistantId, folderId, sortOrder, collapsed ->
-            Quad(assistantId, folderId, sortOrder, collapsed)
+        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow) { assistantId, folderId, sortOrder ->
+            Triple(assistantId, folderId, sortOrder)
         }
-            .flatMapLatest { (assistantId, folderId, sortOrder, collapsed) ->
+            .flatMapLatest { (assistantId, folderId, sortOrder) ->
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
                     conversationRepo.getConversationsOfFolderPaging(folderId, sortOrder)
                 }
                 paging.map { pagingData ->
-                    pagingData.filter { conversation ->
-                        val groupKey = conversationGroupKey(conversation, sortOrder)
-                        groupKey !in collapsed
-                    }.withConversationHeaders(sortOrder) { context.conversationDateLabel(it) }
+                    pagingData.withConversationHeaders(sortOrder) { context.conversationDateLabel(it) }
                 }
             }
             .cachedIn(viewModelScope)

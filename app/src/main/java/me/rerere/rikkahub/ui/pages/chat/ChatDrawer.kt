@@ -466,7 +466,7 @@ fun ChatDrawerContent(
     titleEditState.EditStateContent { target, onUpdate ->
         AlertDialog(
             onDismissRequest = { titleEditState.dismiss() },
-            title = { Text(stringResource(R.string.chat_page_rename)) },
+            title = { Text(stringResource(R.string.chat_page_rename_title)) },
             text = {
                 OutlinedTextField(
                     value = target.title,

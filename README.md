@@ -1,18 +1,15 @@
-<div align="center">
-  <img src="docs/icon.png" alt="App 图标" width="100" />
-  <h1>RikkaHub 本地工具增强版</h1>
+# RikkaHub 本地工具增强版
 
 基于上游 [RikkaHub](https://github.com/re-ovo/rikkahub) 的 Android 定制版。
 
 本仓库：`dormantxxy/rikkahub-storage-experiment`
 
-</div>
-
 ## 📌 项目定位
 
-保留上游的聊天、供应商、模型、MCP、Skills、记忆、翻译等能力，重点做了三块改造：**本地工具增强**、**GitHub 内置工具与 APK 逆向**、**存储层重构**。
+保留上游的聊天、供应商、模型、MCP、Skills、记忆、翻译等能力，在此基础上重点改造：**本地工具增强**、**GitHub 内置工具**、**APK / SO 逆向工具**、**后台托管网页自动化**，以及 **存储层重构**；同时按本仓库需求清理了原版更新检测、赞助提醒与社群入口。
 
 - 上游项目：[re-ovo/rikkahub](https://github.com/re-ovo/rikkahub)
+- 仓库地址：[https://github.com/dormantxxy/rikkahub-storage-experiment](https://github.com/dormantxxy/rikkahub-storage-experiment)
 - 包名保持一致：`me.rerere.rikkahub`
 
 ## ✨ 本地工具
@@ -35,6 +32,24 @@
 
 - 工具输出统一上限 32KB，超长自动落盘 `.tool_outputs/`，只回 4KB 预览
 - `ui_dump` / `logcat` 走快照机制，支持按行区间续读
+
+## 🌐 网页自动化（后台托管 WebView）
+
+与「网页浏览 lite」（`web_fetch`）相互独立，在「助手 → 本地工具 → 网页自动化」开启。
+
+- **工具组**：
+  - `web_snapshot`：读取当前页面的结构化 DOM（带 index 的可交互元素 / 表单 / 文本），附带最近请求与 console 摘要
+  - `web_act`：DOM 级操作 `navigate` / `click` / `input` / `select` / `submit` / `scroll` / `wait`，支持按 `index` 或 CSS `selector` 定位
+  - `web_eval`：在页面上下文执行任意 JavaScript（结果自动解包并截断）
+  - `web_network`：查看 / 等待 / 搜索 / 清空 / 重放捕获的请求（自动携带当前登录 Cookie）
+- **人机共用同一个 WebView**：
+  - 后台托管实例不要求界面置顶，模型可以直接在后台操作
+  - 用户打开侧栏「Browser」（在聊天历史行尾的地球图标）即可 attach 同一个 WebView 查看页面或手动登录，Cookie / localStorage 互通
+  - 退出浏览器页面只 detach 不销毁，模型继续在后台操作；空闲 5 分钟且无页面引用时自动回收内存，登录态保留
+- **顶栏地址栏与必应搜索**：侧栏 Browser 打开即在顶栏显示输入框（不新增多余图标，保留刷新 / 前进 / 更多）。输入合法网址直接访问，输入非网址关键字自动跳转 `https://www.bing.com/search?q=...`。
+- **UA 切换**：浏览器页「更多 → User Agent」支持手机 UA / 电脑 UA / 自定义 UA，切换后自动重载当前页。
+- **网络与 Console 日志**：自动 hook `fetch` / `XMLHttpRequest` / `sendBeacon` 记录请求与响应，并在浏览器页提供 Console Logs 查看。
+- **隔离性**：公共 `ui/webview/WebView.kt` 未改动。聊天消息里的代码块 / Markdown / Mermaid 预览（`contentId` 非空）仍走原独立 WebView 渲染路径，不受托管浏览器和 UA 切换影响。
 
 ## 🐙 GitHub 内置工具
 
@@ -68,55 +83,50 @@
 
 - `so_open`：解析 .so（或列出 APK 内的 .so）：ELF 位数/类型、机器/ABI、buildId、SONAME/NEEDED、导出/导入统计、JNI_OnLoad、init_array、androidApi；节头被抹掉的加固库走 PT_DYNAMIC 回退解析
 - `so_inspect`：exports / imports / symbols / sections / segments / strings，支持 query 过滤与 offset/limit 分页
-- `so_disasm`：按 symbol / vaddr / offset 反汇编，AArch64（ARMv8.0 基线 + NEON：三同/三异/按元素/移位/取模立即数/结构访存/复制等）、ARM32 整数指令与 Thumb；A32 的 VFP/NEON 与 x86/x86_64 不反汇编（保留原字节 `.inst`），绝不误译
-- `so_patch`：按 offset / vaddr / symbol(+delta) 打字节补丁，`bytes`（十六进制）或 `asm`（常用指令汇编：A64 `mov w/xN,#imm`（负数自动 MOVN）/`ret`/`nop`/`b`/`bl`/`cbz`/`cbnz`，A32 `mov rN,#imm`/`bx lr.a32`/`nop.a32`，Thumb16 `movs`/`bx lr`/`nop.t16`，自动校验与目标 ELF 架构一致，同段不得混用架构），可带 expect 原字节校验；任一补丁失败整批不生效，输出到新文件
-- `apk_build` 的 `so_patches`：对 APK 内 `lib/**/*.so` 应用补丁后与其它修改一起重打包、重签名；支持 `allAbi: true` 按同名匹配全部 ABI（跨架构时强制要求 symbol 定位且禁止 asm），重打包保留原条目压缩方式，`resources.arsc` 4 字节、未压缩 `.so` 16KB 对齐（兼容 4KB/16KB 页），重签后可直接安装
-- `arsc_edit`：按 resId 修改 `resources.arsc` 中 bool/int/color/dimen/已有字符串，未指定 config 时优先改 default 条目，解析非法值会直接报错；支持 dimension/fraction 复杂值编码（`mantissa<<8 | radix<<4 | unit`），可指定签名方案输出
+- `so_disasm`：按 symbol / vaddr / offset 反汇编，AArch64（ARMv8.0 基线 + NEON）、ARM32 整数指令与 Thumb；不支持的指令保留原字节 `.inst`，绝不误译
+- `so_patch`：按 offset / vaddr / symbol(+delta) 打字节补丁，`bytes`（十六进制）或 `asm` 汇编，可带 expect 原字节校验；任一补丁失败整批不生效，输出到新文件
+- `apk_build` 的 `so_patches`：对 APK 内 `lib/**/*.so` 应用补丁后与其它修改一起重打包、重签名；支持 `allAbi: true` 匹配全部 ABI；保留原压缩方式，`resources.arsc` 4 字节、未压缩 `.so` 16KB 对齐
+- `arsc_edit`：按 resId 修改 `resources.arsc` 中 bool/int/color/dimen/已有字符串，支持 dimension/fraction 编码；通用 AXML 条目在 `apk_build` 中支持自动解码/重编码
 
 性能上做了按需解压条目、DEX 索引懒缓存、流式分页、后台低优先级线程，避免解析大 APK 时卡 UI。
 
 ## 💾 存储层重构
 
-### 做了什么
+- **正文存储**：每个会话一份 `data.jsonl`（紧凑 JSON 行）+ `index.json`（节点顺序与 `[offset, length]` 偏移），数据库只留会话元数据
+- **读写与压缩**：mmap 偏移切片读；写只 append 变更节点字节并原子替换 `index.json`；空洞率 > 25% 且 > 4MB 时后台压缩重写
+- **搜索与预览**：FTS5 虚表 `message_fts` 增量索引；`ConversationEntity.preview` 列存摘要
+- **数据库**：Room v35，启用 Requery SQLite 与 `libsimple`；遇到 `SQLITE_CORRUPT` 只记日志并保留库文件，不自动删库
 
-- **正文存储**：每个会话一份 `data.jsonl`，每行一条节点的紧凑 JSON；旁边 `index.json` 存节点顺序与每条的 `[offset, length]` 偏移。数据库只留会话元数据
-- **读**：一次 mmap 整个 `data.jsonl`，按偏移直接切片解析，不再逐行 SQL 查询
-- **写**：只把内容变化的节点字节 append 到文件末尾，旧字节自然成为空洞，再原子替换 `index.json`
-- **压缩**：空洞率 > 25% 且文件 > 4MB 时后台重写文件并原子替换索引
-- **消息搜索**：FTS5 虚表 `message_fts` + `message_fts_rowid` 映射表，按会话增量更新索引
-- **会话预览**：`ConversationEntity.preview` 列存最后一条消息摘要，升级时按会话回填
-- **数据库**：Room v35，启用 Requery SQLite 与 `libsimple` 扩展；遇到 `SQLITE_CORRUPT` 只记日志、保留库文件，不再自动删库
+## 🎨 本仓库的界面与体验调整
 
-### 对比官方：好处
-
-- 正文不进数据库。官方把整段 `messages` JSON 存在 `message_node` 表里，会话越长单行越大，改一个节点要重写整行，数据库体积和写入量都高
-- 读全量只要一次 mmap + 偏移切片，省掉逐行游标解析，长会话（几百节点）进会话更快
-- 写只 append 变更节点，不重写整段会话，流式输出时的写放大明显降低
-- 崩溃安全：最多留下未被索引引用的尾部字节，已索引的数据原封不动
-- 数据库损坏风险与对话正文解耦，DB 出问题不再连带丢对话
-
-### 对比官方：代价
-
-- 正文与索引分成两个文件，一致性要自己维护；`index.json` 丢失或对不上会按行重扫 `data.jsonl` 重建（有兜底，但要花时间）
-- 空洞会累积，需要后台压缩重写，压缩期间有额外 IO 与 CPU 开销
-- 备份/恢复要多一层兼容：只带回 `data.jsonl` 时按行重建索引
-- 搜索索引与正文分离，FTS 一致性要自己维护（靠 `message_fts_rowid` 定位行）
-- 数据不在单个 SQLite 文件里，排查问题比官方直接查库麻烦
+- **侧栏布局**：聊天历史行尾提供「搜索」与「Browser」两个纯图标入口；AI 翻译保持独立整行入口。
+- **会话分组折叠**：侧栏「置顶聊天」与每个「日期分组」标题行可点击折叠 / 展开（带方向指示箭头），折叠状态持久化到 SharedPreferences，重启后保留。
+- **会话长按菜单**：「重新生成标题」下方新增「重命名标题」（位于「移至助手」上方），复用输入弹窗修改标题。长按菜单中的「删除」直接执行不弹确认；列表滑动删除仍保留原确认弹窗。
+- **头像缓存与 GIF 保留**：
+  - 助手头像和用户头像使用「输入链接」时，会自动下载一次并保存为应用本地文件（`filesDir/avatar_cache/`），之后不再重复请求网络；GIF 链接保留原始动图字节。
+  - 从相册选择 GIF 作为头像时跳过裁剪直接原样保存（非 GIF 静态图仍走 1:1 裁剪），保证动图正常播放。
+- **已移除的内容**：
+  - 官方更新检测与提醒（`updates.rikka-ai.com`）：包括 IM 模式个人页更新卡片、通知设置里的更新暂停选项、`UpdateChecker` 与 `UpdateCard` 全部移除。
+  - 赞助与赞助提醒（`sponsors.rikka-ai.com`）：设置页赞助入口、赞助页、Ko-fi / 爱发电入口、启动次数累计触发的赞助弹窗全部移除。
+  - 社群入口：设置页「关于」右侧的 QQ 群与 Discord 图标及对应弹窗/跳转全部移除。
+  - 「关于 App」中的 GitHub 仓库与许可证链接已改为本仓库 `dormantxxy/rikkahub-storage-experiment`。
+- **思考计时修复**：修复进程被杀后检查点残留 `Reasoning.finishedAt = null` 导致「思考了 N 秒」无限叠加的问题（会话加载时补收尾时间，UI 层结合真实生成状态判定）。
 
 ## 📖 使用提示
 
 - 开启本地工具：设置 → 助手 → 选择助手 → 本地工具
+- 开启网页自动化：助手 → 本地工具 → 网页自动化
+- 打开浏览器接管：聊天页侧栏 → 聊天历史行尾的地球图标
 - 安装扩展：左侧抽屉 → 扩展商店
 - GitHub 工具：助手 → 本地工具 → GitHub，填 Token 后启用
-- 未绑定工作区时的默认目录：有高级权限为 `/storage/emulated/0/RikkaHub/workspaces/default/files`，无权限回退到应用私有目录
 
 ## 🔨 构建
 
-- GitHub Actions：推送到 `main` 自动构建并发布 Release
+- GitHub Actions：推送到 `main` 自动构建并发布 Release（仅修改文档时可在 commit message 中带 `[skip ci]` 跳过构建）
 - 本地构建需要 Android Studio / Android SDK，并在 `app/` 下提供 `google-services.json`
 - Release 使用仓库内固定签名（`app/keystore/release.keystore`），可覆盖安装旧版本
 
-技术栈：Kotlin、Jetpack Compose、Material 3 Expressive、Koin、Room、DataStore、OkHttp、kotlinx.serialization、Navigation 3。
+技术栈：Kotlin、Jetpack Compose、Material 3 Expressive、Koin、Room、DataStore、OkHttp、kotlinx.serialization、Navigation 3、Coil 3。
 
 ## 📄 许可证
 

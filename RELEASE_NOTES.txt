@@ -1,19 +1,34 @@
 ## 本次构建更新
 
-### 1. GitHub 内置工具（15 个，不依赖 cli）
-新增 `gh_whoami`、`gh_repos`、`gh_repo`、`gh_branch`、`gh_commits`、`gh_file`、`gh_tree`、`gh_issues`、`gh_pulls`、`gh_actions`、`gh_releases`、`gh_search`、`gh_push`、`gh_cache`、`gh_rate_limit`。覆盖仓库、分支、提交、文件读写与目录树、Issue/PR 全流程、Actions（workflow 列表 / 运行状态 / 错误摘要 / 完整日志 / 触发 / 重跑 / 产物下载）、Release 与资产上传替换下载到指定目录、一次提交多文件（含二进制与删除）、按行段读落盘缓存、限流查询。设置页提供 Token 输入与连接测试，未配 Token 时工具不注册、0 token 占用。
+### 1. 网页自动化（后台托管 WebView，4 个工具）
+- 新增独立开关「网页自动化」，与 `web_fetch`（网页浏览 lite）分开启用；`web_fetch` 保持原样不变。
+- `web_snapshot`：读取页面 DOM 可交互元素列表（带 index）、最近请求与 console 摘要。
+- `web_act`：DOM 级导航、点击、输入、下拉选择、提交、滚动、等待（按 index 或 CSS selector 定位）。
+- `web_eval`：执行页面 JS 并自动解包返回字符串结果，截断 64KB。
+- `web_network`：捕获 fetch / XHR / sendBeacon 请求与响应，支持 list / get / search / wait / clear / replay（自动带登录 Cookie）。
 
-### 2. APK 逆向（4 个，纯 Kotlin）
-新增 `apk_open`、`apk_inspect`、`apk_smali`、`apk_build`：读包信息与签名方案、列类名/搜类方法/查字符串与资源/读 Manifest/取单条目、反汇编 Smali、替换删除条目后按 v1/v2/v3 重新签名。不依赖 apktool 或 cli。
+### 2. 侧栏入口与浏览器接管
+- 聊天历史行尾提供「搜索」与「Browser」两个纯图标按钮；AI 翻译恢复为整行入口。
+- Browser 页面直接 attach 后台托管的同一个 WebView：人与模型共用登录态与 Cookie，退出页面只 detach 不销毁，后台操作不中断；无页面 attach 且空闲 5 分钟自动回收内存。
+- 顶栏标题位改为地址栏输入框（不新增顶栏图标，保留刷新 / 前进 / 更多），回车输入网址直达、输入非网址自动跳转必应搜索；支持手机 / 电脑 / 自定义 UA。
+- 聊天消息代码块 / Markdown / Mermaid 渲染页走原公共 `WebView` 路径，不受影响。
 
-### 3. 性能优化（避免卡 UI）
-- APK 条目按需解压，不再整包解压几十 MB；DEX 描述符与类索引懒缓存，查类 O(1)
-- 类名 / 搜索 / 字符串视图改为流式两趟，不再把全量结果堆进内存
-- 签名检测只读文件尾部 8MB；解析与签名跑后台线程并降到 BACKGROUND 优先级
-- 工具输出截断落盘移到 IO 调度器，不阻塞调用协程；`apk_smali` 单次 256KB 封顶
+### 3. 会话列表折叠、重命名与删除交互
+- 置顶聊天与日期分组标题可点击折叠/展开（带箭头指示），折叠状态持久化到 SharedPreferences；折叠只隐藏组内会话、始终保留分组标题行。
+- 修复折叠列表在分页数据刷新/删除时索引越界导致的 `IndexOutOfBoundsException` 闪退。
+- 长按菜单在「重新生成标题」下方新增「重命名标题」（「移至助手」上方），复用输入弹窗修改标题。
+- 长按菜单中的「删除」直接执行不弹确认；滑动删除保留原确认弹窗。
 
-### 4. 存储层
-会话正文改为每会话一份 `data.jsonl` 顺序追加 + `index.json` 偏移索引，mmap 读取；FTS5 消息搜索索引；数据库升级到 v35 并新增会话 `preview` 列；数据库损坏时保留库文件不自动删库。
+### 4. 头像链接缓存与 GIF 动图支持
+- 助手头像与用户头像通过链接设置时，自动下载原始字节到本地 `filesDir/avatar_cache/` 并保存为本地 `file://` 路径，后续显示不再重复发起网络请求；更换头像自动清理旧缓存文件。
+- 从相册选择 GIF 头像时跳过裁剪，原样字节保存，保证 GIF 正常动；普通静态图保持 1:1 裁剪。
 
-### 5. 本地工具增强
-`manage_apps` 新增原位安装（不复制临时文件）、`launch_app` 改用 `am start -n`、`ui_dump` / `logcat` 快照支持按行区间续读、拓展商店卡片图标走 Simple Icons 并本地缓存。
+### 5. 移除更新检测、赞助与社群入口
+- 移除官方更新检测（`UpdateChecker` / `UpdateCard` / `updates.rikka-ai.com`）：IM 模式个人页更新卡片、侧栏更新提醒、通知偏好页更新暂停选项全部清除。
+- 移除赞助相关功能（`SponsorAPI` / `SettingDonatePage` / `sponsors.rikka-ai.com`）：赞助页与设置入口、启动次数累计赞助弹窗、Debug 页赞助计数项全部清除。
+- 移除设置页「关于」右侧的 QQ 群与 Discord 图标及对应弹窗/跳转逻辑。
+- 「关于 App」页 GitHub 仓库与 LICENSE 链接改为 `https://github.com/dormantxxy/rikkahub-storage-experiment`。
+
+### 6. 修复杀进程后思考计时持续叠加
+- 进程被杀时检查点可能残留 `Reasoning.finishedAt = null`，原 UI 仅凭该字段判断生成中而无限计时。
+- 会话加载时自动为残留的未结束 reasoning 按消息结束时间（或会话更新时间）补收尾时间并落盘；UI 层 `loading` 增加真实生成任务状态判定，非生成状态下不再启动计时循环。

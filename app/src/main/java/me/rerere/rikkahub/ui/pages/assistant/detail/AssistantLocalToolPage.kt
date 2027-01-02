@@ -44,6 +44,7 @@ import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.ClipboardPaste
 import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.JavaScript
+import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.MessageQuestion
 import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Tap01
@@ -348,6 +349,7 @@ private fun AssistantLocalToolContent(
             toolItemRaw(option = LocalToolOption.SearchCode, icon = HugeIcons.Code, title = "代码检索", description = "按关键字搜索文件内容")
             toolItemRaw(option = LocalToolOption.FileTree, icon = HugeIcons.FolderOpen, title = "文件树", description = "列出目录结构")
             toolItemRaw(option = LocalToolOption.WebFetch, icon = HugeIcons.Earth, title = "网页浏览", description = "抓取网页正文")
+            toolItemRaw(option = LocalToolOption.WebAutomation, icon = HugeIcons.LanguageCircle, title = "网页自动化", description = "后台托管浏览器：DOM 操作 / JS 执行 / 抓包重放")
             toolItemRaw(option = LocalToolOption.Toolchain, icon = HugeIcons.ComputerTerminal01, title = "工具链增强", description = "查看环境信息 / 搜索并安装扩展包")
             toolItemRaw(option = LocalToolOption.UiAutomation, icon = HugeIcons.SmartPhone01, title = "界面自动化", description = if (hasPrivilege) "点击 / 滑动 / 输入文本 / 查看控件树" else "需要高级权限", enabled = hasPrivilege)
             toolItemRaw(option = LocalToolOption.Screenshot, icon = HugeIcons.SmartPhone01, title = "截屏", description = if (hasPrivilege) "截取屏幕并保存" else "需要高级权限", enabled = hasPrivilege)

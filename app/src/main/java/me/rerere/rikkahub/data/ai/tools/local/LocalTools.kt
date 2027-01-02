@@ -112,6 +112,7 @@ class LocalTools(
     val logcatTool by lazy { buildLogcatTool(shellExecutor) { ToolSnapshot.dir(context) } }
     val appManagerTool by lazy { buildAppManagerTool(shellExecutor) }
     val webFetchTool by lazy { buildWebFetchTool() }
+    val webAutomationTools by lazy { buildWebAutomationTools(context) }
 
     /** 未绑定工作区时设备级工具实际使用的目录（ChatToolFactory 用于输出落盘位置）。 */
     fun fallbackWorkingDir(): String = rikkahubWorkDir
@@ -167,6 +168,7 @@ class LocalTools(
         if (options.contains(LocalToolOption.SearchCode)) tools.add(buildSearchCodeTool(shellExecutor, dir))
         if (options.contains(LocalToolOption.FileTree)) tools.add(buildFileTreeTool(shellExecutor, dir))
         if (options.contains(LocalToolOption.WebFetch)) tools.add(webFetchTool)
+        if (options.contains(LocalToolOption.WebAutomation)) tools.addAll(webAutomationTools)
         // APK 逆向工具：纯 Kotlin，无需 root/Shizuku/cli（Rootfs/SSH 工作区下也可用）
         if (options.contains(LocalToolOption.ApkReverse)) {
             tools.addAll(

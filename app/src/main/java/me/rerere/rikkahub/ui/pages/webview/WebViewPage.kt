@@ -7,6 +7,7 @@ import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.Refresh01
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -20,8 +21,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -30,14 +33,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.local.WebAutomationStore
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.ui.webview.WEB_VIEW_BASE_URL
@@ -49,7 +55,12 @@ import me.rerere.ui.webview.rememberWebViewState
 @Composable
 fun WebViewPage(url: String, contentId: String) {
     val context = LocalContext.current
-    val state = if (url.isNotEmpty()) {
+    // contentId 为空 = 侧栏「浏览器」入口：attach 后台托管的同一个 WebView（模型与人共用）
+    val managed = contentId.isBlank()
+
+    val state = if (managed) {
+        rememberWebViewState(url = if (url.isNotBlank()) url else "about:blank")
+    } else if (url.isNotEmpty()) {
         rememberWebViewState(
             url = url,
             settings = {
@@ -76,11 +87,13 @@ fun WebViewPage(url: String, contentId: String) {
     }
 
     var showDropdown by remember { mutableStateOf(false) }
+    var showUaDialog by remember { mutableStateOf(false) }
     var showConsoleSheet by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf(url.ifBlank { WebAutomationStore.currentUrlState.orEmpty() }) }
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
-    BackHandler(state.canGoBack) {
-        state.goBack()
+    BackHandler(if (managed) WebAutomationStore.canGoBackState else state.canGoBack) {
+        if (managed) WebAutomationStore.attach(context).goBack() else state.goBack()
     }
 
     Scaffold(
@@ -88,8 +101,10 @@ fun WebViewPage(url: String, contentId: String) {
             TopAppBar(
                 title = {
                     Text(
-                        text = state.pageTitle?.takeIf { it.isNotEmpty() } ?: state.currentUrl
-                        ?: "",
+                        text = (if (managed) WebAutomationStore.pageTitleState else state.pageTitle)
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: (if (managed) WebAutomationStore.currentUrlState else state.currentUrl)
+                            ?: "",
                         maxLines = 1,
                         style = MaterialTheme.typography.titleSmall
                     )
@@ -98,13 +113,13 @@ fun WebViewPage(url: String, contentId: String) {
                     BackButton()
                 },
                 actions = {
-                    IconButton(onClick = { state.reload() }) {
+                    IconButton(onClick = { if (managed) WebAutomationStore.attach(context).reload() else state.reload() }) {
                         Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.refresh))
                     }
 
                     IconButton(
-                        onClick = { state.goForward() },
-                        enabled = state.canGoForward
+                        onClick = { if (managed) WebAutomationStore.attach(context).goForward() else state.goForward() },
+                        enabled = if (managed) WebAutomationStore.canGoForwardState else state.canGoForward
                     ) {
                         Icon(HugeIcons.ArrowRight01, contentDescription = stringResource(R.string.webview_page_forward))
                     }
@@ -120,11 +135,19 @@ fun WebViewPage(url: String, contentId: String) {
                             onDismissRequest = { showDropdown = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text("User Agent") },
+                                leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
+                                onClick = {
+                                    showDropdown = false
+                                    showUaDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Open in Browser") },
                                 leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
                                 onClick = {
                                     showDropdown = false
-                                    state.currentUrl?.let { url ->
+                                    (if (managed) WebAutomationStore.currentUrlState else state.currentUrl)?.let { url ->
                                         if (url.isNotBlank()) {
                                             urlHandler.openUri(url)
                                         }
@@ -144,12 +167,62 @@ fun WebViewPage(url: String, contentId: String) {
                 }
             )
         }
-    ) {
-        WebView(
-            state = state,
+    ) { padding ->
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(it),
+                .padding(padding)
+        ) {
+            if (managed) {
+                // 地址栏（仅托管浏览器页显示）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = address,
+                        onValueChange = { address = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        label = { Text("URL") },
+                    )
+                    TextButton(onClick = {
+                        var u = address.trim()
+                        if (u.isNotBlank()) {
+                            if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) u = "https://$u"
+                            address = u
+                            WebAutomationStore.attach(context).loadUrl(u)
+                        }
+                    }) { Text("Go") }
+                }
+                // attach 后台托管的同一个 WebView；退出只 detach 不 destroy
+                AndroidView(
+                    factory = { ctx ->
+                        val wv = WebAutomationStore.attach(ctx)
+                        if (url.isNotBlank() && wv.url.isNullOrBlank()) wv.loadUrl(url)
+                        wv
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { wv -> WebAutomationStore.detach(wv) },
+                )
+            } else {
+                WebView(
+                    state = state,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+
+    if (showUaDialog) {
+        UaDialog(
+            onDismiss = { showUaDialog = false },
+            onApply = { mode, custom ->
+                WebAutomationStore.setUa(mode, custom)
+                showUaDialog = false
+            }
         )
     }
 
@@ -171,26 +244,22 @@ fun WebViewPage(url: String, contentId: String) {
 
                 SafeSelectionContainer {
                     LazyColumn {
-                        items(state.consoleMessages) { message ->
+                        items(if (managed) WebAutomationStore.consoleLines else state.consoleMessages.map { "${it.messageLevel().name}: ${it.message()} (${it.sourceId()}:${it.lineNumber()})" }) { line ->
                             Text(
-                                text = "${message.messageLevel().name}: ${message.message()}\n" +
-                                    "Source: ${message.sourceId()}:${message.lineNumber()}",
+                                text = line,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = JetbrainsMono,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp),
-                                color = when (message.messageLevel().name) {
-                                    "ERROR" -> MaterialTheme.colorScheme.error
-                                    "WARNING" -> MaterialTheme.colorScheme.secondary
-                                    else -> MaterialTheme.colorScheme.onSurface
-                                }
+                                color = if (line.contains("ERROR")) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
                 }
 
-                if (state.consoleMessages.isEmpty()) {
+                if ((if (managed) WebAutomationStore.consoleLines.isEmpty() else state.consoleMessages.isEmpty())) {
                     Text(
                         text = "No console messages",
                         style = MaterialTheme.typography.bodyMedium,
@@ -201,4 +270,40 @@ fun WebViewPage(url: String, contentId: String) {
             }
         }
     }
+}
+
+@Composable
+private fun UaDialog(
+    onDismiss: () -> Unit,
+    onApply: (mode: String, custom: String?) -> Unit,
+) {
+    var selected by remember { mutableStateOf(WebAutomationStore.uaMode) }
+    var custom by remember { mutableStateOf(WebAutomationStore.customUa) }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.webview_page_ua)) },
+        text = {
+            Column {
+                listOf("mobile" to "手机 UA", "desktop" to "电脑 UA", "custom" to "自定义 UA").forEach { (mode, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.RadioButton(
+                            selected = selected == mode,
+                            onClick = { selected = mode },
+                        )
+                        Text(label)
+                    }
+                }
+                if (selected == "custom") {
+                    OutlinedTextField(
+                        value = custom,
+                        onValueChange = { custom = it },
+                        label = { Text("User-Agent 字符串") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onApply(selected, custom) }) { Text("应用") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }

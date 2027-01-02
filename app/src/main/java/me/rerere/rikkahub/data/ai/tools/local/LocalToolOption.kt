@@ -100,4 +100,9 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("apk_reverse")
     data object ApkReverse : LocalToolOption()
+
+    /** 网页自动化：后台托管 WebView，DOM 级操作 / JS 执行 / 请求抓包与重放。 */
+    @Serializable
+    @SerialName("web_automation")
+    data object WebAutomation : LocalToolOption()
 }

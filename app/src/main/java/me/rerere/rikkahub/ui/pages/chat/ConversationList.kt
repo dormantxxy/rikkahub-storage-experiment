@@ -164,9 +164,8 @@ fun ColumnScope.ConversationList(
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {}
 ) {
-    // 折叠只隐藏组内会话项，日期/置顶标题行始终保留，点击即可展开
-    val visibleIndices = (0 until conversations.itemCount).filter { idx ->
-        val item = conversations.peek(idx)
+    // 直接取当前快照列表过滤，不调用 conversations[index]（Paging 分页状态下访问越界会抛异常）
+    val snapshotItems = conversations.itemSnapshotList.items.filter { item ->
         item !is ConversationListItem.Item || item.groupKey !in collapsedGroups
     }
     var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
@@ -219,20 +218,17 @@ fun ColumnScope.ConversationList(
         }
 
         items(
-            count = visibleIndices.size,
-            key = { i ->
-                val index = visibleIndices[i]
-                when (val item = conversations.peek(index)) {
+            count = snapshotItems.size,
+            key = { index ->
+                when (val item = snapshotItems[index]) {
                     // key 带上排序方式，避免切换排序后列表锚定到另一种排序下的同日期分组而发生跳动
                     is ConversationListItem.DateHeader -> "date_${item.sortOrder}_${item.date}"
                     is ConversationListItem.PinnedHeader -> "pinned_header"
                     is ConversationListItem.Item -> item.conversation.id.toString()
-                    null -> "placeholder_$index"
                 }
             }
-        ) { i ->
-            val index = visibleIndices[i]
-            when (val item = conversations[index]) {
+        ) { index ->
+            when (val item = snapshotItems[index]) {
                 is ConversationListItem.DateHeader -> {
                     DateHeaderItem(
                         label = item.label,
@@ -266,9 +262,6 @@ fun ColumnScope.ConversationList(
                     )
                 }
 
-                null -> {
-                    // Placeholder for loading state
-                }
             }
         }
     }

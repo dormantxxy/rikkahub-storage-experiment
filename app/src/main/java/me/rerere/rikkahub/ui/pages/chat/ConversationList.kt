@@ -1,15 +1,19 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Forward02
 import me.rerere.hugeicons.stroke.Pin
+import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.PinOff
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Delete01
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +29,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -148,6 +149,9 @@ fun ColumnScope.ConversationList(
     onClick: (Conversation) -> Unit = {},
     onDelete: (Conversation) -> Unit = {},
     onRegenerateTitle: (Conversation) -> Unit = {},
+    onRenameTitle: (Conversation) -> Unit = {},
+    collapsedGroups: Set<String> = emptySet(),
+    onToggleGroup: (String) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {}
@@ -216,12 +220,16 @@ fun ColumnScope.ConversationList(
                 is ConversationListItem.DateHeader -> {
                     DateHeaderItem(
                         label = item.label,
+                        collapsed = "date_${item.sortOrder}_${item.date}" in collapsedGroups,
+                        onClick = { onToggleGroup("date_${item.sortOrder}_${item.date}") },
                         modifier = Modifier.animateItem()
                     )
                 }
 
                 is ConversationListItem.PinnedHeader -> {
                     PinnedHeader(
+                        collapsed = COLLAPSED_PINNED_KEY in collapsedGroups,
+                        onClick = { onToggleGroup(COLLAPSED_PINNED_KEY) },
                         modifier = Modifier.animateItem()
                     )
                 }
@@ -234,6 +242,7 @@ fun ColumnScope.ConversationList(
                         onClick = onClick,
                         onDelete = onDelete,
                         onRegenerateTitle = onRegenerateTitle,
+                        onRenameTitle = onRenameTitle,
                         onPin = onPin,
                         onMoveToAssistant = onMoveToAssistant,
                         onMoveToFolder = onMoveToFolder,
@@ -252,15 +261,25 @@ fun ColumnScope.ConversationList(
 @Composable
 private fun DateHeaderItem(
     label: String,
+    collapsed: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .clickable(onClick = onClick)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        Icon(
+            imageVector = if (collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.size(6.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
@@ -272,15 +291,25 @@ private fun DateHeaderItem(
 
 @Composable
 private fun PinnedHeader(
+    collapsed: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .clickable(onClick = onClick)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        Icon(
+            imageVector = if (collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.size(4.dp))
         Icon(
             imageVector = HugeIcons.Pin,
             contentDescription = null,
@@ -321,7 +350,6 @@ private fun ConversationItem(
     var showDropdownMenu by remember {
         mutableStateOf(false)
     }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
     val dismissScope = rememberCoroutineScope()
     val dismissState = rememberSwipeToDismissBoxState(
         initialValue = SwipeToDismissBoxValue.Settled,
@@ -329,44 +357,11 @@ private fun ConversationItem(
         confirmValueChange = { it != SwipeToDismissBoxValue.StartToEnd },
         positionalThreshold = { totalDistance -> totalDistance * 0.4f },
     )
-    // 和 MewHub 一样：滑到阈值松手、条目滑出后才弹确认框；取消再滑回来
+    // 滑动删除：滑到阈值松手后直接删除，不弹确认框
     LaunchedEffect(dismissState.settledValue) {
         if (dismissState.settledValue == SwipeToDismissBoxValue.EndToStart) {
-            showDeleteConfirm = true
+            onDelete(conversation)
         }
-    }
-    if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = {
-                showDeleteConfirm = false
-                dismissScope.launch { dismissState.snapTo(SwipeToDismissBoxValue.Settled) }
-            },
-            title = { Text(stringResource(R.string.delete_chat_confirm_title)) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirm = false
-                        onDelete(conversation)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text(stringResource(R.string.common_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        dismissScope.launch { dismissState.snapTo(SwipeToDismissBoxValue.Settled) }
-                    }
-                ) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
     }
     SwipeToDismissBox(
         state = dismissState,
@@ -502,12 +497,24 @@ private fun ConversationItem(
 
                 DropdownMenuItem(
                     text = {
+                        Text(stringResource(id = R.string.chat_page_rename))
+                    },
+                    onClick = {
+                        onRenameTitle(conversation)
+                        showDropdownMenu = false
+                    },
+                    leadingIcon = {
+                        Icon(HugeIcons.PencilEdit01, null)
+                    }
+                )
+
+                DropdownMenuItem(
+                    text = {
                         Text(stringResource(id = R.string.chat_page_delete))
                     },
                     onClick = {
                         showDropdownMenu = false
-                        // 和 MewHub 一致：长按菜单里的删除也先确认，不直接删
-                        showDeleteConfirm = true
+                        onDelete(conversation)
                     },
                     leadingIcon = {
                         Icon(HugeIcons.Delete01, null)

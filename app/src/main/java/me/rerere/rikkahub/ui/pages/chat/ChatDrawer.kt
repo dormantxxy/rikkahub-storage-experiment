@@ -82,6 +82,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
@@ -118,6 +119,7 @@ fun ChatDrawerContent(
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
 
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
+    val collapsedGroups by drawerVm.collapsedGroups.collectAsStateWithLifecycle()
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
@@ -150,6 +152,12 @@ fun ChatDrawerContent(
                 )
             )
         }
+    }
+
+    // 重命名会话标题（复用昵称编辑的 useEditState + AlertDialog 模式）
+    val chatService: ChatService = koinInject()
+    val titleEditState = useEditState<Conversation> { target ->
+        scope.launch { chatService.updateTitle(target.id, target.title.trim()) }
     }
 
     // 移动对话状态
@@ -324,6 +332,9 @@ fun ChatDrawerContent(
                 onRegenerateTitle = {
                     vm.generateTitle(it, true)
                 },
+                onRenameTitle = { titleEditState.open(it) },
+                collapsedGroups = collapsedGroups,
+                onToggleGroup = { drawerVm.toggleCollapsedGroup(it) },
                 onDelete = {
                     scope.launch {
                         vm.deleteConversation(it).join()
@@ -449,6 +460,33 @@ fun ChatDrawerContent(
                 )
             }
         }
+    }
+
+    // 重命名会话标题对话框
+    titleEditState.EditStateContent { target, onUpdate ->
+        AlertDialog(
+            onDismissRequest = { titleEditState.dismiss() },
+            title = { Text(stringResource(R.string.chat_page_rename)) },
+            text = {
+                OutlinedTextField(
+                    value = target.title,
+                    onValueChange = { onUpdate(target.copy(title = it)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { titleEditState.confirm() },
+                    enabled = target.title.isNotBlank()
+                ) { Text(stringResource(R.string.chat_page_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { titleEditState.dismiss() }) {
+                    Text(stringResource(R.string.chat_page_cancel))
+                }
+            }
+        )
     }
 
     // 昵称编辑对话框
@@ -726,14 +764,23 @@ fun ChatDrawerContent(
 @Composable
 private fun DrawerActions(navController: Navigator) {
     Column {
-        // 历史记录入口，行尾是搜索入口
+        // 历史记录入口，行尾依次是搜索、浏览器（纯图标，风格一致）
         DrawerEntry(
             icon = HugeIcons.TransactionHistory,
             text = stringResource(R.string.chat_page_history),
             onClick = { navController.navigate(Screen.History) },
-            trailingIcon = HugeIcons.Search01,
-            trailingDescription = stringResource(R.string.chat_page_search_chats),
-            onTrailingClick = { navController.navigate(Screen.MessageSearch) },
+            trailingIcons = listOf(
+                TrailingAction(
+                    icon = HugeIcons.Search01,
+                    description = stringResource(R.string.chat_page_search_chats),
+                    onClick = { navController.navigate(Screen.MessageSearch) },
+                ),
+                TrailingAction(
+                    icon = HugeIcons.Earth,
+                    description = stringResource(R.string.chat_page_menu_browser),
+                    onClick = { navController.navigate(Screen.WebView()) },
+                ),
+            ),
         )
 
         // 媒体创作入口
@@ -743,72 +790,27 @@ private fun DrawerActions(navController: Navigator) {
             onClick = { navController.navigate(Screen.MediaCreationSessions) },
         )
 
-        // 翻译 + 浏览器 半宽同行
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            HalfDrawerEntry(
-                icon = HugeIcons.LanguageCircle,
-                text = stringResource(R.string.chat_page_menu_ai_translator),
-                onClick = { navController.navigate(Screen.Translator) },
-                modifier = Modifier.weight(1f),
-            )
-            HalfDrawerEntry(
-                icon = HugeIcons.Earth,
-                text = stringResource(R.string.chat_page_menu_browser),
-                onClick = { navController.navigate(Screen.WebView()) },
-                modifier = Modifier.weight(1f),
-            )
-        }
+        // AI 翻译回归整行
+        DrawerEntry(
+            icon = HugeIcons.LanguageCircle,
+            text = stringResource(R.string.chat_page_menu_ai_translator),
+            onClick = { navController.navigate(Screen.Translator) },
+        )
     }
 }
 
-@Composable
-private fun HalfDrawerEntry(
-    icon: ImageVector,
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
+private data class TrailingAction(
+    val icon: ImageVector,
+    val description: String,
+    val onClick: () -> Unit,
+)
 
 @Composable
 private fun DrawerEntry(
     icon: ImageVector,
     text: String,
     onClick: () -> Unit,
-    trailingIcon: ImageVector? = null,
-    trailingDescription: String? = null,
-    onTrailingClick: () -> Unit = {},
+    trailingIcons: List<TrailingAction> = emptyList(),
 ) {
     Surface(
         onClick = onClick,
@@ -838,24 +840,25 @@ private fun DrawerEntry(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            if (trailingIcon != null) {
-                // 不用 IconButton，它的 48dp 最小尺寸会把这一行撑得比其他行高
+            // 不用 IconButton，它的 48dp 最小尺寸会把这一行撑得比其他行高
+            trailingIcons.forEach { action ->
                 Box(
                     modifier = Modifier
-                        .padding(end = 4.dp)
+                        .padding(end = 2.dp)
                         .size(32.dp)
                         .clip(CircleShape)
-                        .clickable(onClick = onTrailingClick),
+                        .clickable(onClick = action.onClick),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = trailingIcon,
-                        contentDescription = trailingDescription,
+                        imageVector = action.icon,
+                        contentDescription = action.description,
                         modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
+            Spacer(Modifier.size(2.dp))
         }
     }
 }

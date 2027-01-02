@@ -88,16 +88,19 @@ private class ReasoningState(
 private fun rememberReasoningState(
     reasoning: UIMessagePart.Reasoning,
     previewWhileLoading: Boolean,
+    generating: Boolean,
 ): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current
-    val loading = reasoning.finishedAt == null
+    // 只有当前会话确实在生成、且该 reasoning 未收尾时才算「思考中」；
+    // 进程被杀后恢复出来的残留 finishedAt=null 不会再让计时一直涨
+    val loading = generating && reasoning.finishedAt == null
     val scrollState = rememberScrollState()
 
     val state = remember(reasoning.createdAt) {
         ReasoningState(
             scrollState = scrollState,
             initialDuration = reasoning.finishedAt?.let { it - reasoning.createdAt }
-                ?: (Clock.System.now() - reasoning.createdAt)
+                ?: if (generating) (Clock.System.now() - reasoning.createdAt) else Duration.ZERO
         )
     }
 
@@ -205,12 +208,14 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     assistant: Assistant?,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
+    generating: Boolean = false,
 ) {
     // 文本样式默认收起，生成中也不自动展开预览
     val previewWhileLoading = style == ChainOfThoughtStyle.CARD
     val (state, loading) = rememberReasoningState(
         reasoning = reasoning,
         previewWhileLoading = previewWhileLoading,
+        generating = generating,
     )
     val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
     val showThinkingTitle = loading && thinkingTitle != null

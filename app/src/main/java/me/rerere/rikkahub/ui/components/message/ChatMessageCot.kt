@@ -74,6 +74,7 @@ fun ThinkingStepsSummary(
     loading: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    // 只统计有收尾时间的 reasoning，避免进程被杀后残留 finishedAt=null 导致汇总时长异常
     val activeStep = steps.lastOrNull()?.takeIf { loading && it.isRunning() }
     // 只在阶段变化时（换了思考标题、换了工具、进入汇总）播放切换动画；
     // 同一阶段内的更新（计时、流式参数）直接刷新，不触发动画
@@ -183,7 +184,7 @@ private fun finishedSummary(steps: List<ThinkingStep>): String {
     val thinkingDuration = steps.fold(Duration.ZERO) { acc, step ->
         val reasoning = (step as? ThinkingStep.ReasoningStep)?.reasoning ?: return@fold acc
         val finishedAt = reasoning.finishedAt ?: return@fold acc
-        acc + (finishedAt - reasoning.createdAt)
+        acc + (finishedAt - reasoning.createdAt).coerceAtLeast(Duration.ZERO)
     }
     val hasReasoning = steps.any { it is ThinkingStep.ReasoningStep }
     val toolCount = steps.count { it is ThinkingStep.ToolStep || it is ThinkingStep.ServerToolStep }

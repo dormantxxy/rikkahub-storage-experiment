@@ -227,7 +227,7 @@ object WebAutomationStore {
     }
 
     private fun addConsole(line: String) {
-        val post = {
+        val post: () -> Unit = {
             val list = (consoleLines + line.take(2000)).takeLast(64)
             consoleLines = list
             synchronized(console) {
@@ -245,7 +245,7 @@ object WebAutomationStore {
     }
 
     fun snapshotRecords(): List<NetRecord> = synchronized(records) { records.toList() }
-    fun getRecord(index: Int): NetRecord? = synchronized(records) { records.getOrNull(index) }
+    fun getRecord(index: Int): NetRecord? = synchronized(records) { records.firstOrNull { it.seq == index } }
     fun snapshotConsole(): List<String> = synchronized(console) { console.toList() }
 
     /** 在页面上下文执行 JS，10 秒超时，结果截断 64KB。 */
@@ -289,7 +289,7 @@ object WebAutomationStore {
         return evalJs(js)
     }
 
-    private inner class Bridge {
+    private class Bridge {
         @JavascriptInterface
         fun record(json: String) {
             try {

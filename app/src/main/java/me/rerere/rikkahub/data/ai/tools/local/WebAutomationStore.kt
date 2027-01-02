@@ -151,7 +151,7 @@ object WebAutomationStore {
 
     fun isReady(): Boolean = webView != null
 
-    fun currentUrl(): String? = webView?.url
+    fun currentUrl(): String? = currentUrlState
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     fun ensure(context: Context): WebView = synchronized(this) {
@@ -185,6 +185,7 @@ object WebAutomationStore {
             }
         }
         webView = wv
+        wv.evaluateJavascript(WebInjection.HOOK_JS, null)
         lastActiveMs = System.currentTimeMillis()
         scheduleIdle()
         wv

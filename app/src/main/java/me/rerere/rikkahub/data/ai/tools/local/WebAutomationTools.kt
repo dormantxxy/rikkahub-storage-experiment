@@ -14,6 +14,7 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /** 网页自动化工具组：操作后台托管的同一个 WebView，与人随时接管共用 Cookie/日志。 */
 internal fun buildWebAutomationTools(context: Context): List<Tool> = listOf(
@@ -35,6 +36,16 @@ private fun JsonObject.int(key: String, def: Int): Int =
 private fun JsonObject.bool(key: String, def: Boolean = false): Boolean =
     str(key)?.toBooleanStrictOrNull() ?: def
 
+/** evaluateJavascript 回调返回的是 JS 值的 JSON 编码，字符串结果需要再解一层。 */
+private fun unwrapJsResult(raw: String): String {
+    val t = raw.trim()
+    if (t.isEmpty() || t == "null" || t == "undefined") return "{}"
+    return runCatching {
+        val v = JSONTokener(t).nextValue()
+        if (v is String) v else t
+    }.getOrDefault(t)
+}
+
 private fun webSnapshotTool(context: Context) = Tool(
     name = "web_snapshot",
     description = "读取后台浏览器当前页面的结构化 DOM（带 index 的可交互元素/表单/文本）以及 console 和最近请求摘要。按 index 配合 web_act 操作。",
@@ -53,7 +64,7 @@ private fun webSnapshotTool(context: Context) = Tool(
         if (msg != null) listOf(UIMessagePart.Text(msg))
         else runCatching {
             val raw = WebAutomationStore.snapshot(o.int("max_elements", 80))
-            val obj = JSONObject(raw)
+            val obj = JSONObject(unwrapJsResult(raw))
             val out = buildJsonObject {
                 put("url", obj.optString("url"))
                 put("title", obj.optString("title"))
@@ -121,7 +132,7 @@ private fun webActTool(context: Context) = Tool(
             o.str("value")?.let { opt.put("value", it) }
             o.str("index")?.toIntOrNull()?.let { opt.put("index", it) }
             o.str("delta")?.toIntOrNull()?.let { opt.put("delta", it) }
-            val res = WebAutomationStore.act(action, opt)
+            val res = unwrapJsResult(WebAutomationStore.act(action, opt))
             val wait = o.int("wait_ms", 0)
             if (wait > 0) kotlinx.coroutines.delay(wait.coerceAtMost(10_000).toLong())
             val out = buildJsonObject {
@@ -147,11 +158,11 @@ private fun webEvalTool(context: Context) = Tool(
     },
     needsApproval = { false },
     execute = { args ->
-        val code = args.jsonObject.str("code") ?: error("code is required")
         val msg = ensureReady(context)
         if (msg != null) listOf(UIMessagePart.Text(msg))
         else runCatching {
-            val res = WebAutomationStore.evalJs(code)
+            val code = args.jsonObject.str("code") ?: error("code is required")
+            val res = unwrapJsResult(WebAutomationStore.evalJs(code))
             listOf(UIMessagePart.Text(buildJsonObject { put("result", res) }.toString()))
         }.getOrElse { listOf(UIMessagePart.Text("{\"error\":\"${it.message}\"}")) }
     },
@@ -244,7 +255,7 @@ private fun webNetworkTool(context: Context) = Tool(
                 "replay" -> {
                     val idx = o.str("index")?.toIntOrNull() ?: error("replay 需要 index")
                     val r = WebAutomationStore.getRecord(idx) ?: error("找不到记录 #$idx")
-                    val res = WebAutomationStore.replay(r, o.str("method"), o.str("headers"), o.str("body"))
+                    val res = unwrapJsResult(WebAutomationStore.replay(r, o.str("method"), o.str("headers"), o.str("body")))
                     buildJsonObject { put("replayed", idx); put("url", r.url); put("result", res) }
                 }
                 else -> {

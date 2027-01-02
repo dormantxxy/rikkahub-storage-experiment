@@ -69,8 +69,9 @@
 - `so_open`：解析 .so（或列出 APK 内的 .so）：ELF 位数/类型、机器/ABI、buildId、SONAME/NEEDED、导出/导入统计、JNI_OnLoad、init_array、androidApi；节头被抹掉的加固库走 PT_DYNAMIC 回退解析
 - `so_inspect`：exports / imports / symbols / sections / segments / strings，支持 query 过滤与 offset/limit 分页
 - `so_disasm`：按 symbol / vaddr / offset 反汇编，AArch64（ARMv8.0 基线 + NEON：三同/三异/按元素/移位/取模立即数/结构访存/复制等）、ARM32 整数指令与 Thumb；A32 的 VFP/NEON 与 x86/x86_64 不反汇编（保留原字节 `.inst`），绝不误译
-- `so_patch`：按 offset / vaddr / symbol(+delta) 打字节补丁，可带 expect 原字节校验；任一补丁失败整批不生效，输出到新文件
-- `apk_build` 的 `so_patches`：对 APK 内 `lib/**/*.so` 应用补丁后与其它修改一起重打包、重签名
+- `so_patch`：按 offset / vaddr / symbol(+delta) 打字节补丁，`bytes`（十六进制）或 `asm`（常用指令汇编：A64 `mov w/xN,#imm`（负数自动 MOVN）/`ret`/`nop`/`b`/`bl`/`cbz`/`cbnz`，A32 `mov rN,#imm`/`bx lr.a32`/`nop.a32`，Thumb16 `movs`/`bx lr`/`nop.t16`，自动校验与目标 ELF 架构一致，同段不得混用架构），可带 expect 原字节校验；任一补丁失败整批不生效，输出到新文件
+- `apk_build` 的 `so_patches`：对 APK 内 `lib/**/*.so` 应用补丁后与其它修改一起重打包、重签名；支持 `allAbi: true` 按同名匹配全部 ABI（跨架构时强制要求 symbol 定位且禁止 asm），重打包保留原条目压缩方式，`resources.arsc` 4 字节、未压缩 `.so` 16KB 对齐（兼容 4KB/16KB 页），重签后可直接安装
+- `arsc_edit`：按 resId 修改 `resources.arsc` 中 bool/int/color/dimen/已有字符串，未指定 config 时优先改 default 条目，解析非法值会直接报错；支持 dimension/fraction 复杂值编码（`mantissa<<8 | radix<<4 | unit`），可指定签名方案输出
 
 性能上做了按需解压条目、DEX 索引懒缓存、流式分页、后台低优先级线程，避免解析大 APK 时卡 UI。
 

@@ -59,6 +59,8 @@ class SoFile(val data: ByteArray) {
         val bytes: ByteArray,
         val expect: ByteArray? = null,
         val note: String = "",
+        /** 非空表示 bytes 由 asm 汇编而来：a64 / a32 / thumb16（用于校验与目标 ELF 架构一致） */
+        val asmArch: String? = null,
     )
 
     data class AppliedPatch(

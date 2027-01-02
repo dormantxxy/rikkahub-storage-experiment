@@ -640,17 +640,32 @@ object ApkTools {
                             if (targets.isEmpty()) return@runCatching "so_patches[$idx] 没有匹配到任何 .so：$name"
                             val pArr0 = runCatching { e["patches"]?.jsonArray }.getOrNull()
                                 ?: return@runCatching "so_patches[$idx] 缺少 patches 数组"
-                            for (target in targets) {
-                            if (target in removed) return@runCatching "so_patches 与 edits 删除冲突：$target"
-                            if (target in replacements) return@runCatching "edits 与 so_patches 冲突：$target 同时出现在两边，请只保留一种"
-                            val origBytes = ApkPackager.readEntry(src.absolutePath, target)
-                                ?: return@runCatching "APK 里找不到条目 $target（可用 so_open 查看 APK 内的 .so 列表）"
-                            if (!SoFile.isElf(origBytes)) return@runCatching "$target 不是 ELF 文件"
-                            val so = try { SoFile(origBytes) } catch (ex: SoFile.ElfException) { return@runCatching "$target 解析失败：${ex.message}" }
-                            val specs = try { SoTools.parsePatchArray(pArr0) } catch (ex: IllegalArgumentException) { return@runCatching "$target：${ex.message}" }
-                            val (patchedBytes, applied) = try { so.patch(specs) } catch (ex: SoFile.ElfException) { return@runCatching "$target：${ex.message}" }
-                            replacements[target] = patchedBytes
-                            soPatchSummary.add("$target: ${applied.size} 处（${applied.joinToString("；") { a -> "${a.target} → offset=0x${a.offset.toString(16)} before=[${SoFile.hex(a.before)}] after=[${SoFile.hex(a.after)}]" }}）")
+                            val specs = try { SoTools.parsePatchArray(pArr0) } catch (ex: IllegalArgumentException) { return@runCatching "so_patches[$idx]：${ex.message}" }
+                            // 先加载全部目标 ELF，再统一校验：跨架构同步只允许 symbol 定位（offset/vaddr 和指令编码按 ABI 不同）
+                            val loaded = targets.map { target ->
+                                if (target in removed) return@runCatching "so_patches 与 edits 删除冲突：$target"
+                                if (target in replacements) return@runCatching "edits 与 so_patches 冲突：$target 同时出现在两边，请只保留一种"
+                                val origBytes = ApkPackager.readEntry(src.absolutePath, target)
+                                    ?: return@runCatching "APK 里找不到条目 $target（可用 so_open 查看 APK 内的 .so 列表）"
+                                if (!SoFile.isElf(origBytes)) return@runCatching "$target 不是 ELF 文件"
+                                val so = try { SoFile(origBytes) } catch (ex: SoFile.ElfException) { return@runCatching "$target 解析失败：${ex.message}" }
+                                target to so
+                            }
+                            val machines = loaded.map { it.second.machine }.distinct()
+                            if (machines.size > 1) {
+                                val archDesc = loaded.joinToString(", ") { "${it.first}=${it.second.machineName}" }
+                                if (specs.any { it.symbol == null }) {
+                                    return@runCatching "allAbi 同步的目标包含多种架构（$archDesc）：offset/vaddr 在不同 ABI 下地址不同，补丁必须用 symbol 定位（如 symbol+delta），或按 ABI 拆成多条 so_patches"
+                                }
+                                if (specs.any { it.asmArch != null }) {
+                                    return@runCatching "allAbi 同步的目标包含多种架构（$archDesc）：asm 指令编码与架构绑定，不能同时用于多种 ABI；请按 ABI 拆成多条，或改用 bytes"
+                                }
+                            }
+                            for ((target, so) in loaded) {
+                                try { SoTools.validateSpecsForElf(so, specs) } catch (ex: IllegalArgumentException) { return@runCatching "$target：${ex.message}" }
+                                val (patchedBytes, applied) = try { so.patch(specs) } catch (ex: SoFile.ElfException) { return@runCatching "$target：${ex.message}" }
+                                replacements[target] = patchedBytes
+                                soPatchSummary.add("$target: ${applied.size} 处（${applied.joinToString("；") { a -> "${a.target} → offset=0x${a.offset.toString(16)} before=[${SoFile.hex(a.before)}] after=[${SoFile.hex(a.after)}]" }}）")
                             }
                         }
                     }
@@ -700,13 +715,14 @@ object ApkTools {
 
     private fun arscEditTool(context: android.content.Context, workDir: () -> String) = Tool(
         name = "arsc_edit",
-        description = "修改 resources.arsc 中的简单资源值（bool/int/color/dimen/已在字符串池中的 string），按 resId 定位。edits 为 JSON 数组字符串 [{id:\"0x7f......\", value:\"true\", config?:\"\"}]，输出到 out。字符串池无法新增文本，只能复用已有字符串。",
+        description = "修改 resources.arsc 中的简单资源值（bool/int/color/dimen/已在字符串池中的 string），按 resId 定位。edits 为 JSON 数组字符串 [{id:\"0x7f......\", value:\"true\", config?:\"\"}]，不填 config 时优先改 default 配置条目；再用 scheme 重新签名输出到 out。字符串池无法新增文本，只能复用已有字符串。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
                     putStr("path", "APK 文件路径（相对工作区或绝对）")
                     putStr("out", "输出 APK 路径")
                     putStr("edits", "JSON 数组字符串：[{id:\"0x7f0b0001\", value:\"false\", config?:\"\"}]，id 也支持十进制")
+                    putEnum("scheme", listOf("v1", "v2", "v3", "v1+v2", "v1+v3", "v2+v3", "v1+v2+v3"), "签名方案，默认 v1+v2+v3")
                 },
                 required = listOf("path", "out", "edits"),
             )
@@ -757,7 +773,7 @@ object ApkTools {
                     buildString {
                         appendLine("已生成: ${dst.absolutePath}")
                         appendLine("大小: ${result.outSize} bytes, 条目: ${result.entryCount}")
-                        appendLine("签名: ${scheme.label}")
+                        appendLine("签名: ${scheme.label} (v1=${result.signedV1} v2=${result.signedV2} v3=${result.signedV3})")
                         appendLine("ARSC 修改 ${lines.size} 处:")
                         for (l in lines) appendLine("  $l")
                     }.trimEnd()

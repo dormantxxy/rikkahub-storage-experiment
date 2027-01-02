@@ -234,7 +234,9 @@ object ArscReader {
             val radix = (data ushr 4) and 0x3
             val mantissa = data shr 8
             val unit = data and 0xF
-            val mult = when (radix) { 0 -> 1.0 / (1 shl 8); 1 -> 1.0 / (1 shl 15); 2 -> 1.0 / (1 shl 23); else -> 1.0 / (1 shl 31) }
+            // aapt/aapt2 的实际编码：data = (mantissa << 8) | (radix << 4) | unit，
+            // RADIX_MULTS = {1, 1/128, 1/32768, 1/8388608}（radix=0 表示整数 ×1）。
+            val mult = when (radix) { 0 -> 1.0; 1 -> 1.0 / (1 shl 7); 2 -> 1.0 / (1 shl 15); else -> 1.0 / (1 shl 23) }
             val v = mantissa * mult
             val suffix = if (isFraction) "%" else when (unit) { 0 -> "px"; 1 -> "dp"; 2 -> "sp"; 3 -> "pt"; 4 -> "in"; 5 -> "mm"; else -> "px" }
             return (if (v == Math.floor(v) && !v.isInfinite()) v.toLong().toString() else v.toString()) + suffix
@@ -261,8 +263,15 @@ object ArscReader {
          * 仅支持 default 配置下的简单条目（非 complex、非 compact），写入原 Res_value 的 data 字段。
          */
         fun replaceValue(resId: Int, newText: String, configFilter: String? = null): ByteArray {
-            val target = entries.firstOrNull { it.resId == resId && !it.isComplex && !it.isCompact && (configFilter == null || it.config == configFilter) }
-                ?: throw ArscException("找不到可修改的资源 0x${resId.toUInt().toString(16)}")
+            val candidates = entries.filter { it.resId == resId && !it.isComplex && !it.isCompact }
+            if (candidates.isEmpty()) throw ArscException("找不到可修改的资源 0x${resId.toUInt().toString(16)}（不存在或为 complex/compact 条目）")
+            val target = if (configFilter == null) {
+                // 未指定 config 时优先改 default 配置条目，避免误改某个限定符（如 -night / -zh）条目
+                candidates.firstOrNull { it.config.isEmpty() } ?: candidates.first()
+            } else {
+                candidates.firstOrNull { it.config == configFilter }
+                    ?: throw ArscException("资源 0x${resId.toUInt().toString(16)} 没有 config=\"$configFilter\" 的条目（可用配置：${candidates.joinToString(", ") { if (it.config.isEmpty()) "default" else it.config }}）")
+            }
             val out = bytes.copyOf()
             val entryOff = target.entryFileOff
             val entrySize = u16(out, entryOff)
@@ -277,18 +286,46 @@ object ArscReader {
             return out
         }
 
+        /**
+         * 把浮点数编码成 Res_value 的 complex（dimension/fraction）data：
+         * data = (mantissa << 8) | (radix << 4) | unit，实际值 = mantissa * RADIX_MULTS[radix]。
+         * 依次尝试 4 档精度，取误差最小且 mantissa 落在 24 位有符号范围内的方案。
+         */
+        private fun encodeComplex(num: Double, unit: Int): Int {
+            val mults = doubleArrayOf(1.0, 128.0, 32768.0, 8388608.0)
+            var bestData = 0
+            var bestErr = Double.MAX_VALUE
+            for ((radix, mult) in mults.withIndex()) {
+                val m = Math.round(num * mult)
+                if (m < -0x800000L || m > 0x7FFFFFL) continue
+                val err = Math.abs(m / mult - num)
+                if (err < bestErr) { bestErr = err; bestData = ((m.toInt() shl 8) and -256) or (radix shl 4) or (unit and 0xF) }
+            }
+            if (bestErr == Double.MAX_VALUE) throw ArscException("数值 $num 超出 dimension 可表示范围")
+            // 允许的量级误差：相对 1e-4（换算成绝对值），避免 16.000000000000001 这种被拒
+            if (bestErr > Math.max(1e-3, Math.abs(num) * 1e-4)) throw ArscException("数值 $num 无法精确表示为 dimension")
+            return bestData
+        }
+
         private fun parseNewValue(text: String, oldType: Int, gs: StringPool): Pair<Int, Int> {
             val t = text.trim()
-            // 按原类型优先解释
+            // 按原类型优先解释；格式不符时抛错，绝不静默写成 0/false
             when (oldType) {
-                0x12 -> return 0x12 to (if (t == "true" || t == "1") -1 else 0)
+                0x12 -> {
+                    val b = when (t.lowercase()) { "true", "1" -> -1; "false", "0" -> 0; else -> throw ArscException("bool 资源只接受 true/false/1/0：$t") }
+                    return 0x12 to b
+                }
                 0x10, 0x11 -> {
-                    val v = if (t.startsWith("0x")) t.substring(2).toULong(16).toInt() else t.toIntOrNull() ?: 0
-                    return oldType to v
+                    val lt = t.lowercase()
+                    val parsed = if (lt.startsWith("0x") || lt.startsWith("-0x")) t.toLongOrNull(0) else t.toLongOrNull()
+                    if (parsed == null || parsed < Int.MIN_VALUE || parsed > 0xFFFFFFFFL) throw ArscException("整数值非法（需在 32 位范围内）：$t")
+                    return oldType to parsed.toInt()
                 }
                 0x1c, 0x1d, 0x1e, 0x1f -> {
                     val hex = t.removePrefix("#")
-                    return oldType to (hex.toULongOrNull(16)?.toInt() ?: 0)
+                    if (hex.isEmpty() || hex.length > 8 || hex.any { it.digitToIntOrNull(16) == null }) throw ArscException("颜色值非法（应如 #ff112233 或 #112233）：$t")
+                    val v = hex.toULong(16).toInt()
+                    return oldType to v
                 }
                 0x03 -> {
                     // 字符串值：在全局池里找已有字符串，找不到则报错（不改池）
@@ -297,22 +334,31 @@ object ArscReader {
                     throw ArscException("字符串值「$t」不在现有字符串池中（本实现不改写字符串池；请改用已有字符串，或改 AXML 文本资源）")
                 }
                 0x05 -> { // dimension
-                    val m = Regex("""^(-?[\d.]+)(px|dp|sp|pt|in|mm)$""").find(t)
-                    if (m != null) {
-                        val num = m.groupValues[1].toDouble()
-                        val unit = when (m.groupValues[2]) { "px" -> 0; "dp" -> 1; "sp" -> 2; "pt" -> 3; "in" -> 4; "mm" -> 5; else -> 0 }
-                        // Res_value.TYPE_DIMENSION: (mantissa << 16) | (radix << 4) | unit，
-                        // radix=0(23p0) 表示 mantissa 以 1/256 为单位：16dp -> mantissa=16*256。
-                        val data = (Math.round(num * 256).toInt() shl 16) or (0 shl 4) or unit
-                        return 0x05 to data
-                    }
+                    val m = Regex("^(-?[0-9]+(?:\\.[0-9]+)?)(px|dp|dip|sp|pt|in|mm)$").find(t.lowercase())
+                        ?: throw ArscException("dimension 资源格式应如 16dp / 1.5sp：$t")
+                    val num = m.groupValues[1].toDoubleOrNull() ?: throw ArscException("dimension 数值非法：$t")
+                    val unit = when (m.groupValues[2]) { "px" -> 0; "dp", "dip" -> 1; "sp" -> 2; "pt" -> 3; "in" -> 4; "mm" -> 5; else -> 0 }
+                    return 0x05 to encodeComplex(num, unit)
+                }
+                0x06 -> { // fraction（如 50%）
+                    val m = Regex("""^(-?[0-9]+(?:\.[0-9]+)?)%$""").find(t)
+                        ?: throw ArscException("fraction 资源格式应如 50%：$t")
+                    val num = m.groupValues[1].toDoubleOrNull() ?: throw ArscException("fraction 数值非法：$t")
+                    return 0x06 to encodeComplex(num, 0)
                 }
             }
-            // 兜底按文本类型猜
+            // 兜底按文本类型猜（0x00 null 等其它旧类型，或跨类型赋值）
             if (t == "true" || t == "false") return 0x12 to (if (t == "true") -1 else 0)
-            if (t.startsWith("#")) return 0x1c to (t.removePrefix("#").toULongOrNull(16)?.toInt() ?: 0)
-            if (t.startsWith("0x")) return 0x11 to (t.substring(2).toULongOrNull(16)?.toInt() ?: 0)
-            t.toIntOrNull()?.let { return 0x10 to it }
+            if (t.startsWith("#")) {
+                val v = t.removePrefix("#").toULongOrNull(16)?.toInt() ?: throw ArscException("颜色值非法：$t")
+                return 0x1c to v
+            }
+            if (t.lowercase().let { it.startsWith("0x") || it.startsWith("-0x") }) {
+                val v = t.toLongOrNull(0)
+                if (v == null || v < Int.MIN_VALUE || v > 0xFFFFFFFFL) throw ArscException("十六进制整数非法（需在 32 位范围内）：$t")
+                return 0x11 to v.toInt()
+            }
+            t.toLongOrNull()?.let { if (it in Int.MIN_VALUE..Int.MAX_VALUE) return 0x10 to it.toInt() else throw ArscException("整数超出 int 范围：$t") }
             val idx = gs.strings.indexOf(t)
             if (idx >= 0) return 0x03 to idx
             throw ArscException("无法解析资源值「$t」")

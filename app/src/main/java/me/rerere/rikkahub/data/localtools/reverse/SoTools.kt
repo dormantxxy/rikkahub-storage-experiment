@@ -37,7 +37,7 @@ object SoTools {
         SoToolInfo("so_open", listOf("-"), "打开 .so 或列出 APK 内的 .so：架构/ABI/buildId/soname/NEEDED/导出导入/JNI_OnLoad/init_array", false),
         SoToolInfo("so_inspect", listOf("exports", "imports", "symbols", "sections", "segments", "strings"), "查看导出函数、导入符号、全部符号、节表、段表、字符串", false),
         SoToolInfo("so_disasm", listOf("-"), "按符号/虚拟地址/文件偏移反汇编（AArch64 / ARM32 / Thumb）", false),
-        SoToolInfo("so_patch", listOf("-"), "按 offset/vaddr/symbol(+delta) 修改 .so 字节（可带 expect 校验），输出到新文件", true),
+        SoToolInfo("so_patch", listOf("-"), "按 offset/vaddr/symbol(+delta) 修改 .so 字节（bytes 十六进制或 asm 常用指令，可带 expect 校验），输出到新文件", true),
     )
 
     private const val MAX_LIMIT = 500
@@ -130,57 +130,86 @@ object SoTools {
 
     /**
      * 常用汇编指令 → 机器码（纯 Kotlin，零外部工具链）。
-     * 支持分号分隔多条指令，用于验证短路：mov/ret/nop/bx/movs。
-     * 不覆盖的指令请直接用 bytes 十六进制。
+     * 支持分号分隔多条指令，同一段 asm 里只能是一种架构（a64 / a32 / thumb16），混用会报错。
+     *
+     * AArch64：mov w/xN,#imm（正数 movz，负数 movn）、ret、nop、b/bl #偏移、cbz/cbnz w/xN,#偏移
+     * A32：    mov rN,#imm（支持 -1..-256 走 mvn）、bx lr.a32、nop.a32
+     * Thumb16：movs rN,#imm、bx lr、nop.t16
+     * 偏移量单位为字节，相对该指令自身地址；复杂指令请直接用 bytes 十六进制。
+     *
+     * @return Pair(机器码, 架构名 "a64"/"a32"/"thumb16")
      */
-    private fun assembleAsm(asm: String): ByteArray {
+    private fun assembleAsm(asm: String): Pair<ByteArray, String> {
         val out = java.io.ByteArrayOutputStream()
         fun u32le(v: Int) { out.write(v and 0xFF); out.write((v ushr 8) and 0xFF); out.write((v ushr 16) and 0xFF); out.write((v ushr 24) and 0xFF) }
         fun u16le(v: Int) { out.write(v and 0xFF); out.write((v ushr 8) and 0xFF) }
         val parts = asm.split(";").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         if (parts.isEmpty()) throw IllegalArgumentException("asm 为空")
-        val movRe = Regex("""^mov\s+(w|x|r)(\d+)\s*,\s*#?(-?\d+|0x[0-9a-f]+)$""")
-        val movsRe = Regex("""^movs\s+r(\d+)\s*,\s*#?(-?\d+|0x[0-9a-f]+)$""")
-        val bRe = Regex("""^b\s*#?(-?\d+|0x[0-9a-f]+)$""")
-        val cbzRe = Regex("""^(cbz|cbnz)\s+(w|x)(\d+)\s*,\s*#?(-?\d+|0x[0-9a-f]+)$""")
+        val numPat = """(-?0x[0-9a-f]+|-?\d+)"""
+        val movRe = Regex("""^mov\s+(w|x|r)(\d+)\s*,\s*#?$numPat$""")
+        val movsRe = Regex("""^movs\s+r(\d+)\s*,\s*#?$numPat$""")
+        val bRe = Regex("""^(b|bl)\s+#?$numPat$""")
+        val cbzRe = Regex("""^(cbz|cbnz)\s+(w|x)(\d+)\s*,\s*#?$numPat$""")
+        var arch: String? = null
+        fun pick(a: String, clean: String) {
+            if (arch == null) arch = a
+            else if (arch != a) throw IllegalArgumentException("asm 混用了不同架构的指令（$arch 与 $a）：$clean；请拆成多次 patch 或显式指定 .a64/.a32/.t16 后缀")
+        }
         for (line in parts) {
             val clean = line.replace(Regex("""\s+"""), " ")
             when {
-                clean == "ret" -> u32le(0xD65F03C0)                 // AArch64 ret
-                clean == "nop" -> u32le(0xD503201F)                 // AArch64 nop
-                clean == "bx lr" -> u16le(0x4770)                   // Thumb16 bx lr
-                clean == "bx lr (arm)" || clean == "bx lr.a32" -> u32le(0xE12FFF1E)
-                clean == "nop.w" -> u16le(0xBF00)                   // Thumb16 nop
-                clean == "nop (arm)" || clean == "nop.a32" -> u32le(0xE1A00000)
+                clean == "ret" || clean == "ret.a64" -> { pick("a64", clean); u32le(0xD65F03C0.toInt()) }
+                clean == "nop" || clean == "nop.a64" -> { pick("a64", clean); u32le(0xD503201F.toInt()) }
+                clean == "nop.t16" || clean == "nop.w" -> { pick("thumb16", clean); u16le(0xBF00) }
+                clean == "nop.a32" || clean == "nop (arm)" || clean == "nop.arm" -> { pick("a32", clean); u32le(0xE1A00000.toInt()) }
+                clean == "bx lr" || clean == "bx lr.t16" || clean == "bx lr.thumb" -> { pick("thumb16", clean); u16le(0x4770) }
+                clean == "bx lr.a32" || clean == "bx lr (arm)" || clean == "bx lr.arm" || clean == "ret.a32" || clean == "ret.arm" -> {
+                    pick("a32", clean); u32le(0xE12FFF1E.toInt())
+                }
+                clean == "ret.t16" || clean == "ret.thumb" -> { pick("thumb16", clean); u16le(0x4770) }
                 movsRe.matches(clean) -> {
                     val m = movsRe.find(clean)!!
                     val rd = m.groupValues[1].toInt()
-                    val imm = parseNum(m.groupValues[2])!!.toInt()
-                    if (rd !in 0..7 || imm !in 0..255) throw IllegalArgumentException("asm 不支持: $clean（Thumb movs 需 r0..r7, #0..255）")
-                    u16le(0x2000 or (rd shl 8) or imm)
+                    val imm = parseNum(m.groupValues[2])!!
+                    if (rd !in 0..7 || imm !in 0L..255L) throw IllegalArgumentException("asm 不支持: $clean（Thumb movs 需 r0..r7, #0..255）")
+                    pick("thumb16", clean)
+                    u16le(0x2000 or (rd shl 8) or imm.toInt())
                 }
                 movRe.matches(clean) -> {
                     val m = movRe.find(clean)!!
-                    val kind = m.groupValues[1]; val rd = m.groupValues[2].toInt(); val imm = parseNum(m.groupValues[3])!!.toInt()
+                    val kind = m.groupValues[1]; val rd = m.groupValues[2].toInt(); val imm = parseNum(m.groupValues[3])!!
                     when (kind) {
-                        "w", "x" -> { // AArch64 movz (imm16 范围内)
-                            if (rd !in 0..30 || imm !in 0..65535) throw IllegalArgumentException("asm 不支持: $clean（AArch64 movz 需 w0..w30/x0..x30, #0..65535）")
-                            val base = if (kind == "w") 0x52800000 else 0xD2800000
-                            u32le(base or (imm shl 5) or rd)
+                        "w", "x" -> { // AArch64 movz / movn
+                            if (rd !in 0..30) throw IllegalArgumentException("asm 不支持: $clean（AArch64 需 w0..w30 / x0..x30）")
+                            pick("a64", clean)
+                            val word = if (kind == "w") 0x52800000 else 0xD2800000.toInt()
+                            val notWord = if (kind == "w") 0x12800000 else 0x92800000.toInt()
+                            when {
+                                imm in 0L..65535L -> u32le(word or (imm.toInt() shl 5) or rd)
+                                imm in -65535L..-1L -> u32le(notWord or (((imm.inv() and 0xFFFF).toInt()) shl 5) or rd)
+                                else -> throw IllegalArgumentException("asm 不支持: $clean（AArch64 mov 立即数需在 -65535..65535）")
+                            }
                         }
-                        "r" -> { // ARM32 A32 mov
-                            if (rd !in 0..15 || imm !in 0..255) throw IllegalArgumentException("asm 不支持: $clean（A32 mov 需 r0..r15, #0..255）")
-                            u32le(0xE3A00000 or (rd shl 12) or imm)
+                        "r" -> { // ARM32 A32 mov / mvn
+                            if (rd !in 0..15) throw IllegalArgumentException("asm 不支持: $clean（A32 需 r0..r15）")
+                            pick("a32", clean)
+                            when {
+                                imm in 0L..255L -> u32le(0xE3A00000.toInt() or (rd shl 12) or imm.toInt())
+                                imm in -256L..-1L -> u32le(0xE3E00000.toInt() or (rd shl 12) or (imm.inv() and 0xFF).toInt())
+                                else -> throw IllegalArgumentException("asm 不支持: $clean（A32 mov 立即数需在 -256..255）")
+                            }
                         }
                         else -> throw IllegalArgumentException("asm 不支持: $clean")
                     }
                 }
                 bRe.matches(clean) -> {
-                    // AArch64 B / BL（imm26 字偏移）；支持相对字节偏移 -134217728..134217724（4 对齐）
-                    val imm = parseNum(bRe.find(clean)!!.groupValues[1])!!
+                    // AArch64 B(0x14000000) / BL(0x94000000)，imm26 字偏移
+                    val m = bRe.find(clean)!!
+                    val op = m.groupValues[1]; val imm = parseNum(m.groupValues[2])!!
                     val words = imm / 4
-                    if (imm % 4 != 0 || words !in -33554432..33554431) throw IllegalArgumentException("asm 不支持: $clean（B 需 4 字节对齐且在 ±128MB 内）")
-                    u32le(0x14000000 or (words.toInt() and 0x03FFFFFF))
+                    if (imm % 4 != 0L || words !in -33554432L..33554431L) throw IllegalArgumentException("asm 不支持: $clean（B/BL 偏移需 4 字节对齐且在 ±128MB 内）")
+                    pick("a64", clean)
+                    u32le(((if (op == "bl") 0x94000000.toInt() else 0x14000000) or (words.toInt() and 0x03FFFFFF)))
                 }
                 cbzRe.matches(clean) -> {
                     // AArch64 CBZ / CBNZ（imm19 字偏移）
@@ -188,14 +217,15 @@ object SoTools {
                     val op = m.groupValues[1]; val sf = if (m.groupValues[2] == "x") 1 else 0
                     val rt = m.groupValues[3].toInt(); val imm = parseNum(m.groupValues[4])!!
                     val words = imm / 4
-                    if (imm % 4 != 0 || words !in -262144..262143 || rt !in 0..30) throw IllegalArgumentException("asm 不支持: $clean（CBZ/CBNZ 需 4 字节对齐、±1MB、r0..r30）")
+                    if (imm % 4 != 0L || words !in -262144L..262143L || rt !in 0..30) throw IllegalArgumentException("asm 不支持: $clean（CBZ/CBNZ 需 4 字节对齐、±1MB、w0..w30/x0..x30）")
+                    pick("a64", clean)
                     val base = if (op == "cbz") 0x34000000 else 0x35000000
                     u32le(base or (sf shl 31) or ((words.toInt() and 0x7FFFF) shl 5) or rt)
                 }
-                else -> throw IllegalArgumentException("asm 不支持的指令: $clean（可用 mov/movs/ret/nop/bx lr/b/cbz/cbnz，复杂补丁请用 bytes 十六进制）")
+                else -> throw IllegalArgumentException("asm 不支持的指令: $clean（可用 A64: mov w/xN,#imm / ret / nop / b / bl / cbz / cbnz；A32: mov rN,#imm / bx lr.a32 / nop.a32；Thumb16: movs rN,#imm / bx lr / nop.t16。复杂指令请用 bytes 十六进制）")
             }
         }
-        return out.toByteArray()
+        return out.toByteArray() to (arch ?: "a64")
     }
 
     private fun parsePatch(el: JsonObject): SoFile.PatchSpec {
@@ -212,7 +242,8 @@ object SoTools {
         if (given > 1) throw IllegalArgumentException("offset / vaddr / symbol 只能用其中一个")
         if (bytesHex != null && asm != null) throw IllegalArgumentException("bytes 和 asm 只能给一个")
         if (bytesHex == null && asm == null) throw IllegalArgumentException("patch 需要 bytes（十六进制）或 asm（汇编文本）之一")
-        val patchBytes = if (asm != null) assembleAsm(asm) else parseHexBytes(bytesHex!!, "bytes")
+        val asmRes = if (asm != null) assembleAsm(asm) else null
+        val patchBytes = asmRes?.first ?: parseHexBytes(bytesHex!!, "bytes")
         return SoFile.PatchSpec(
             offset = off,
             vaddr = va,
@@ -221,6 +252,7 @@ object SoTools {
             bytes = patchBytes,
             expect = expectHex?.let { parseHexBytes(it, "expect") },
             note = note,
+            asmArch = asmRes?.second,
         )
     }
 
@@ -238,6 +270,22 @@ object SoTools {
         }
         if (specs.isEmpty()) throw IllegalArgumentException("patches 为空")
         return specs
+    }
+
+    /** 校验 asm 补丁的指令架构与目标 ELF 一致（A64 只能写 aarch64 库，A32/Thumb16 只能写 arm 库）。 */
+    internal fun validateSpecsForElf(so: SoFile, specs: List<SoFile.PatchSpec>) {
+        for ((i, sp) in specs.withIndex()) {
+            val a = sp.asmArch ?: continue
+            val ok = when (a) {
+                "a64" -> so.machine == 183
+                "a32", "thumb16" -> so.machine == 40
+                else -> false
+            }
+            if (!ok) {
+                val need = if (a == "a64") "aarch64" else "arm(32)"
+                throw IllegalArgumentException("patches[${i}] 的 asm 是 $a 指令，只能用于 $need 的 .so，但目标 ELF 机器是 ${so.machineName}；请改用 bytes 十六进制或换用对应架构的 asm")
+            }
+        }
     }
 
     // ==================== 工具 1：so_open ====================
@@ -555,7 +603,7 @@ object SoTools {
 
     private fun soPatchTool(workDir: () -> String) = Tool(
         name = "so_patch",
-        description = "修改 .so 字节并输出到新文件（不改原文件）。patches 是 JSON 数组，每项 {offset|vaddr|symbol, delta?, bytes:\"十六进制\" 或 asm:\"mov w0, #1; ret\", expect?:\"原字节十六进制\", note?}；offset/vaddr/symbol 三选一，bytes/asm 二选一，expect 给了就先校验原字节不一致则整批失败。asm 支持 mov/movs/ret/nop/bx lr/b/cbz/cbnz；复杂指令用 bytes。path 为 .so，或 APK+entry（此时输出的是改好的单独 .so，不改 APK）。改 APK 内 .so 并重打包签名请用 apk_build 的 so_patches。",
+        description = "修改 .so 字节并输出到新文件（不改原文件）。patches 是 JSON 数组，每项 {offset|vaddr|symbol, delta?, bytes:\"十六进制\" 或 asm:\"mov w0, #1; ret\", expect?:\"原字节十六进制\", note?}；offset/vaddr/symbol 三选一，bytes/asm 二选一，expect 给了就先校验原字节不一致则整批失败。asm 支持 A64: mov w/xN,#imm(负数转 movn)/ret/nop/b/bl #偏移/cbz/cbnz；A32: mov rN,#imm(负数转 mvn)/bx lr.a32/nop.a32；Thumb16: movs/bx lr/nop.t16；同一段 asm 必须同架构且与目标 ELF 架构一致；复杂指令用 bytes。path 为 .so，或 APK+entry（此时输出的是改好的单独 .so，不改 APK）。改 APK 内 .so 并重打包签名请用 apk_build 的 so_patches。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -564,7 +612,7 @@ object SoTools {
                     putStr("out", "输出 .so 文件路径（不能与 path 相同）")
                     putStr(
                         "patches",
-                        "JSON 数组字符串：[{offset|vaddr|symbol, delta?, bytes:\"1f 20 03 d5\", expect?:\"..\", note?\"\"}]"
+                        "JSON 数组字符串：[{offset|vaddr|symbol, delta?, bytes:\"1f 20 03 d5\" 或 asm:\"mov w0, #1; ret\", expect?:\"..\", note?\"\"}]"
                     )
                 },
                 required = listOf("path", "out", "patches"),
@@ -589,6 +637,7 @@ object SoTools {
                     }
                     val so = SoFile(inp.bytes)
                     val specs = try { parsePatchArray(arr) } catch (e: IllegalArgumentException) { return@runCatching e.message ?: "patches 参数错误" }
+                    try { validateSpecsForElf(so, specs) } catch (e: IllegalArgumentException) { return@runCatching e.message ?: "patches 架构不匹配" }
                     val (patched, applied) = so.patch(specs)
                     val sha = SoFile.hexCompact(java.security.MessageDigest.getInstance("SHA-256").digest(patched))
                     dst.parentFile?.mkdirs()

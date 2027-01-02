@@ -50,10 +50,10 @@ object ApkPackager {
         return extra
     }
 
-    /** 该条目需要的对齐字节数：resources.arsc 4 字节，未压缩 .so 4096 字节，其它 1。 */
+    /** 该条目需要的对齐字节数：resources.arsc 4 字节，未压缩 .so 16384 字节（同时满足 4KB 与 16KB 页大小设备），其它 1。 */
     private fun alignOf(name: String, stored: Boolean): Int = when {
         name == "resources.arsc" && stored -> 4
-        name.endsWith(".so", ignoreCase = true) && stored -> 4096
+        name.endsWith(".so", ignoreCase = true) && stored -> 16384
         else -> 1
     }
 

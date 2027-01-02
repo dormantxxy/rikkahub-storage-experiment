@@ -93,7 +93,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import java.time.ZoneId
+import kotlinx.datetime.toInstant
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -362,7 +362,6 @@ class ChatService(
                 // 进程被杀时 finishGeneration 来不及执行，检查点里可能留下 finishedAt=null 的 reasoning。
                 // 加载时按消息结束时间（或会话最后更新时间）补一个收尾时间，避免重启后计时一直涨。
                 val now = Clock.System.now()
-                val zone = ZoneId.systemDefault()
                 val fallbackEnd = kotlin.time.Instant.fromEpochMilliseconds(conv0.updateAt.toEpochMilli())
                 val repaired = conv0.copy(
                     messageNodes = conv0.messageNodes.map { node ->
@@ -375,8 +374,7 @@ class ChatService(
                                         parts = message.parts.map { part ->
                                             if (part is UIMessagePart.Reasoning && part.finishedAt == null) {
                                                 val messageEnd = message.finishedAt
-                                                    ?.atZone(zone)?.toInstant()?.toEpochMilli()
-                                                    ?.let { kotlin.time.Instant.fromEpochMilliseconds(it) }
+                                                    ?.toInstant(kotlinx.datetime.TimeZone.currentSystemDefault())
                                                 part.copy(
                                                     finishedAt = maxOf(
                                                         part.createdAt,

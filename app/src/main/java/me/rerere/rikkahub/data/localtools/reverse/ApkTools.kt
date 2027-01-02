@@ -39,6 +39,7 @@ object ApkTools {
         ),
         ApkToolInfo("apk_smali", listOf("-"), "反汇编指定类（或多个类）为 Smali 文本", false),
         ApkToolInfo("apk_build", listOf("-"), "重建 APK：替换/删除条目、按 7 种方案签名", true),
+        ApkToolInfo("arsc_edit", listOf("-"), "修改 resources.arsc 中的简单资源值（bool/int/color/dimen/已有字符串）", true),
     )
 
     private const val MAX_LIMIT = 500
@@ -49,6 +50,7 @@ object ApkTools {
         apkInspectTool(workDirProvider),
         apkSmaliTool(workDirProvider),
         apkBuildTool(context, workDirProvider),
+        arscEditTool(context, workDirProvider),
     )
 
     // ==================== 工具 1：apk_open ====================
@@ -502,7 +504,7 @@ object ApkTools {
 
     private fun apkBuildTool(context: android.content.Context, workDir: () -> String) = Tool(
         name = "apk_build",
-        description = "重建 APK：edits 替换/删除条目（JSON 数组，{name,content} 替换、{name,delete:true} 删除、{name,content_base64} 二进制）；smali_edits 改 dex 里的类代码（JSON 对象 {类描述符: smali 全文}，先用 apk_smali 拿 smali 改完回填）；so_patches 改 APK 内 .so 字节（JSON 数组 [{name,patches:[{offset|vaddr|symbol,delta?,bytes,expect?,note?}]}]，先用 so_disasm 确认）；再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
+        description = "重建 APK：edits 替换/删除条目（JSON 数组，{name,content} 替换、{name,delete:true} 删除、{name,content_base64} 二进制）；smali_edits 改 dex 里的类代码（JSON 对象 {类描述符: smali 全文}，先用 apk_smali 拿 smali 改完回填）；so_patches 改 APK 内 .so 字节（JSON 数组 [{name,allAbi?,patches:[{offset|vaddr|symbol,delta?,bytes 或 asm,expect?,note?}]}]，先用 so_disasm 确认；allAbi=true 自动同步所有 ABI 同名 so）；再用 scheme 签名（v1/v2/v3/v1+v2/v1+v3/v2+v3/v1+v2+v3，默认 v1+v2+v3）写到 out。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -512,7 +514,7 @@ object ApkTools {
                     putEnum("scheme", listOf("v1", "v2", "v3", "v1+v2", "v1+v3", "v2+v3", "v1+v2+v3"), "签名方案，默认 v1+v2+v3")
                     putStr("smali_edits", "JSON 对象字符串 {类描述符: smali 全文}，改 dex 里的类代码（如 Lme/foo/Bar;）。先用 apk_smali 拿 smali，改完回填。类不存在时按新增类处理")
                     putStr("dex", "新增类放到哪个 dex（如 2 或 classes2.dex），缺省放第一个 dex")
-                    putStr("so_patches", "JSON 数组字符串：[{name:\"lib/arm64-v8a/libx.so\", patches:[{offset|vaddr|symbol, delta?, bytes:\"十六进制\", expect?,\"note?}]}]。先用 so_disasm 确认指令字节，再改 .so 并随 APK 一起重签")
+                    putStr("so_patches", "JSON 数组字符串：[{name:\"lib/arm64-v8a/libx.so\", allAbi?:true, patches:[{offset|vaddr|symbol, delta?, bytes:\"十六进制\" 或 asm:\"mov w0, #1; ret\", expect?,note?}]}]。allAbi=true 会同步 patch 所有 lib/*/同名.so。先用 so_disasm 确认指令字节，再改 .so 并随 APK 一起重签")
                 },
                 required = listOf("path", "out"),
             )
@@ -547,10 +549,10 @@ object ApkTools {
                                 replacements[name] = java.util.Base64.getDecoder().decode(b64)
                             } else {
                                 val content = e["content"].text() ?: continue
-                                replacements[name] = if (name == "AndroidManifest.xml") {
-                                    // 必须把原 manifest 的属性 resourceId 表带回去，
+                                replacements[name] = if (name == "AndroidManifest.xml" || isBinaryXmlReplacement(src.absolutePath, name)) {
+                                    // 必须把原 AXML 的属性 resourceId / 类型表带回去，
                                     // 否则所有 android: 属性 id 为 0，装包报 No value supplied for <android:name>
-                                    val orig = ApkPackager.readEntry(src.absolutePath, "AndroidManifest.xml")
+                                    val orig = ApkPackager.readEntry(src.absolutePath, name)
                                     val meta = if (orig != null) runCatching { Axmler.extractAttrMeta(orig) }.getOrDefault(emptyMap()) else emptyMap()
                                     val resIds = meta.mapValues { it.value.resId }
                                     val attrTypes = meta.mapValues { it.value.type }
@@ -629,18 +631,27 @@ object ApkTools {
                             val e = runCatching { el.jsonObject }.getOrNull()
                                 ?: return@runCatching "so_patches[$idx] 不是 JSON 对象"
                             val name = e["name"].text() ?: return@runCatching "so_patches[$idx] 缺少 name（APK 内条目名，如 lib/arm64-v8a/libx.so）"
-                            if (name in removed) return@runCatching "so_patches 与 edits 删除冲突：$name"
-                            if (name in replacements) return@runCatching "edits 与 so_patches 冲突：$name 同时出现在两边，请只保留一种"
-                            val pArr = runCatching { e["patches"]?.jsonArray }.getOrNull()
+                            val allAbi = e["allAbi"].text() == "true"
+                            val targets = if (allAbi) {
+                                val base = name.substringAfterLast('/')
+                                ApkPackager.listEntryNames(src.absolutePath)
+                                    .filter { it.startsWith("lib/") && it.endsWith("/$base") }
+                            } else listOf(name)
+                            if (targets.isEmpty()) return@runCatching "so_patches[$idx] 没有匹配到任何 .so：$name"
+                            val pArr0 = runCatching { e["patches"]?.jsonArray }.getOrNull()
                                 ?: return@runCatching "so_patches[$idx] 缺少 patches 数组"
-                            val origBytes = ApkPackager.readEntry(src.absolutePath, name)
-                                ?: return@runCatching "APK 里找不到条目 $name（可用 so_open 查看 APK 内的 .so 列表）"
-                            if (!SoFile.isElf(origBytes)) return@runCatching "$name 不是 ELF 文件"
-                            val so = try { SoFile(origBytes) } catch (ex: SoFile.ElfException) { return@runCatching "$name 解析失败：${ex.message}" }
-                            val specs = try { SoTools.parsePatchArray(pArr) } catch (ex: IllegalArgumentException) { return@runCatching "$name：${ex.message}" }
-                            val (patchedBytes, applied) = try { so.patch(specs) } catch (ex: SoFile.ElfException) { return@runCatching "$name：${ex.message}" }
-                            replacements[name] = patchedBytes
-                            soPatchSummary.add("$name: ${applied.size} 处（${applied.joinToString("；") { a -> "${a.target} → offset=0x${a.offset.toString(16)} before=[${SoFile.hex(a.before)}] after=[${SoFile.hex(a.after)}]" }}）")
+                            for (target in targets) {
+                            if (target in removed) return@runCatching "so_patches 与 edits 删除冲突：$target"
+                            if (target in replacements) return@runCatching "edits 与 so_patches 冲突：$target 同时出现在两边，请只保留一种"
+                            val origBytes = ApkPackager.readEntry(src.absolutePath, target)
+                                ?: return@runCatching "APK 里找不到条目 $target（可用 so_open 查看 APK 内的 .so 列表）"
+                            if (!SoFile.isElf(origBytes)) return@runCatching "$target 不是 ELF 文件"
+                            val so = try { SoFile(origBytes) } catch (ex: SoFile.ElfException) { return@runCatching "$target 解析失败：${ex.message}" }
+                            val specs = try { SoTools.parsePatchArray(pArr0) } catch (ex: IllegalArgumentException) { return@runCatching "$target：${ex.message}" }
+                            val (patchedBytes, applied) = try { so.patch(specs) } catch (ex: SoFile.ElfException) { return@runCatching "$target：${ex.message}" }
+                            replacements[target] = patchedBytes
+                            soPatchSummary.add("$target: ${applied.size} 处（${applied.joinToString("；") { a -> "${a.target} → offset=0x${a.offset.toString(16)} before=[${SoFile.hex(a.before)}] after=[${SoFile.hex(a.after)}]" }}）")
+                            }
                         }
                     }
 
@@ -672,6 +683,85 @@ object ApkTools {
                         }
                     }.trimEnd()
                 }.getOrElse { "[apk_build] ${it.javaClass.simpleName}: ${it.message.orEmpty().take(300)}" }
+                listOf(UIMessagePart.Text(out))
+            }
+        },
+    )
+
+    /** 判断替换的 .xml 在原 APK 里是不是二进制 AXML（magic 0x0003） */
+    private fun isBinaryXmlReplacement(apkPath: String, name: String): Boolean {
+        if (!name.endsWith(".xml", ignoreCase = true)) return false
+        val orig = ApkPackager.readEntryHead(apkPath, name, 8) ?: return false
+        val b = orig.first
+        return b.size >= 8 && (b[0].toInt() and 0xFF) == 0x03 && (b[1].toInt() and 0xFF) == 0x00
+    }
+
+    // ==================== 工具 5：arsc_edit ====================
+
+    private fun arscEditTool(context: android.content.Context, workDir: () -> String) = Tool(
+        name = "arsc_edit",
+        description = "修改 resources.arsc 中的简单资源值（bool/int/color/dimen/已在字符串池中的 string），按 resId 定位。edits 为 JSON 数组字符串 [{id:\"0x7f......\", value:\"true\", config?:\"\"}]，输出到 out。字符串池无法新增文本，只能复用已有字符串。",
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    putStr("path", "APK 文件路径（相对工作区或绝对）")
+                    putStr("out", "输出 APK 路径")
+                    putStr("edits", "JSON 数组字符串：[{id:\"0x7f0b0001\", value:\"false\", config?:\"\"}]，id 也支持十进制")
+                },
+                required = listOf("path", "out", "edits"),
+            )
+        },
+        needsApproval = { false },
+        execute = { args ->
+            heavy {
+                val out = runCatching {
+                    val o = args.obj() ?: return@runCatching "参数必须是 JSON 对象"
+                    val path = o["path"].text() ?: return@runCatching "缺少 path"
+                    val outPath = o["out"].text() ?: return@runCatching "缺少 out"
+                    val editsRaw = o["edits"].text() ?: return@runCatching "缺少 edits"
+                    val src = File(resolveHostPath(path, workDir()) ?: path)
+                    if (!src.isFile) return@runCatching "找不到源 APK：${src.absolutePath}"
+                    val dst = File(resolveHostPath(outPath, workDir()) ?: outPath)
+                    dst.parentFile?.mkdirs()
+                    val arr = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(editsRaw).jsonArray }.getOrNull()
+                        ?: return@runCatching "edits 必须是 JSON 数组"
+                    val arscBytes = ApkPackager.readEntry(src.absolutePath, "resources.arsc")
+                        ?: return@runCatching "APK 里没有 resources.arsc"
+                    var arsc = arscBytes
+                    val lines = ArrayList<String>()
+                    for ((idx, el) in arr.withIndex()) {
+                        val e = runCatching { el.jsonObject }.getOrNull()
+                            ?: return@runCatching "edits[$idx] 不是 JSON 对象"
+                        val idStr = e["id"].text() ?: return@runCatching "edits[$idx] 缺少 id"
+                        val value = e["value"].text() ?: return@runCatching "edits[$idx] 缺少 value"
+                        val config = e["config"].text()
+                        val resId = (if (idStr.startsWith("0x") || idStr.startsWith("0X")) idStr.substring(2).toULongOrNull(16)
+                            else idStr.toULongOrNull())?.toInt()
+                            ?: return@runCatching "edits[$idx] id 格式非法：$idStr"
+                        val a = ArscReader.Arsc(arsc)
+                        val before = a.findById(resId).filter { config == null || it.config == config }.joinToString(" | ") { "${it.typeName}/${it.name}=${it.valueText}" }
+                        arsc = try { a.replaceValue(resId, value, config) } catch (ex: ArscReader.ArscException) {
+                            return@runCatching "edits[$idx] 0x${resId.toUInt().toString(16)}：$ex"
+                        }
+                        lines.add("0x${resId.toUInt().toString(16)}: $before -> $value")
+                    }
+                    val keyDer = context.assets.open("apk_signer_key.der").use { it.readBytes() }
+                    val certDer = context.assets.open("apk_signer_cert.der").use { it.readBytes() }
+                    val signer = ApkSigner.loadDerKey(keyDer, certDer)
+                    val schemeText = o["scheme"].text() ?: "v1+v2+v3"
+                    val scheme = ApkSigner.SignatureScheme.parse(schemeText)
+                    val result = ApkPackager.buildSignedApkToFile(
+                        srcApkPath = src.absolutePath, outApkPath = dst.absolutePath,
+                        replacements = mapOf("resources.arsc" to arsc), signer = signer, scheme = scheme,
+                    )
+                    buildString {
+                        appendLine("已生成: ${dst.absolutePath}")
+                        appendLine("大小: ${result.outSize} bytes, 条目: ${result.entryCount}")
+                        appendLine("签名: ${scheme.label}")
+                        appendLine("ARSC 修改 ${lines.size} 处:")
+                        for (l in lines) appendLine("  $l")
+                    }.trimEnd()
+                }.getOrElse { "[arsc_edit] ${it.javaClass.simpleName}: ${it.message.orEmpty().take(300)}" }
                 listOf(UIMessagePart.Text(out))
             }
         },

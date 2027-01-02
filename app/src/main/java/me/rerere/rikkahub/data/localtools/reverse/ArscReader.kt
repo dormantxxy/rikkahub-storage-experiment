@@ -301,7 +301,9 @@ object ArscReader {
                     if (m != null) {
                         val num = m.groupValues[1].toDouble()
                         val unit = when (m.groupValues[2]) { "px" -> 0; "dp" -> 1; "sp" -> 2; "pt" -> 3; "in" -> 4; "mm" -> 5; else -> 0 }
-                        val data = (Math.round(num * 256).toInt() shl 8) or (1 shl 4) or unit
+                        // Res_value.TYPE_DIMENSION: (mantissa << 16) | (radix << 4) | unit，
+                        // radix=0(23p0) 表示 mantissa 以 1/256 为单位：16dp -> mantissa=16*256。
+                        val data = (Math.round(num * 256).toInt() shl 16) or (0 shl 4) or unit
                         return 0x05 to data
                     }
                 }

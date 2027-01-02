@@ -30,6 +30,33 @@ object ApkPackager {
         }
     }
 
+    /**
+     * 计算 STORED 条目的 zipalign extra 字段，使数据起点落在 [align] 字节边界。
+     * 结构：id(0xD935,2B) + size(2B) + payload(size)，总长 extraLen >= 4。
+     * 条件：(written + 30 + nameLen + extraLen) % align == 0。
+     */
+    private fun alignExtra(written: Long, name: String, align: Int): ByteArray {
+        val base = written + 30 + name.toByteArray(Charsets.UTF_8).size
+        val pad = (align - (base % align).toInt()) % align
+        if (pad == 0) return ByteArray(0)
+        var extraLen = pad
+        while (extraLen < 4) extraLen += align
+        val extra = ByteArray(extraLen)
+        extra[0] = 0x35.toByte()   // 0xD935 = zipalign Android 扩展 id
+        extra[1] = 0xD9.toByte()
+        val sz = extraLen - 4
+        extra[2] = (sz and 0xFF).toByte()
+        extra[3] = ((sz ushr 8) and 0xFF).toByte()
+        return extra
+    }
+
+    /** 该条目需要的对齐字节数：resources.arsc 4 字节，未压缩 .so 4096 字节，其它 1。 */
+    private fun alignOf(name: String, stored: Boolean): Int = when {
+        name == "resources.arsc" && stored -> 4
+        name.endsWith(".so", ignoreCase = true) && stored -> 4096
+        else -> 1
+    }
+
     class BuildResult(val apkBytes: ByteArray, val entryCount: Int, val signedV1: Boolean, val signedV2: Boolean, val signedV3: Boolean = false, val scheme: ApkSigner.SignatureScheme? = null, val outSize: Long = apkBytes.size.toLong())
 
     /** 读取 ZIP 全部条目（保序） */
@@ -198,33 +225,39 @@ object ApkPackager {
         val digests = LinkedHashMap<String, String>()   // name -> SHA-256 base64，V1 用
         var entryCount = 0
 
-        // 内存里已有完整字节的条目（用户替换的内容、arsc、V1 三件套）走这里。
+        // 原 APK 内每个条目的压缩方式：保留原 method（extractNativeLibs=false 的 so 是 STORED，
+        // 必须继续保持 STORED + 4096 对齐，否则安装后 dlopen failed / not page aligned）。
+        val origMethods = HashMap<String, Int>()
+        ZipFile(srcApkPath).use { zf ->
+            val en = zf.entries()
+            while (en.hasMoreElements()) {
+                val e = en.nextElement()
+                if (!e.isDirectory) origMethods[e.name] = e.method
+            }
+        }
+        fun shouldStore(name: String): Boolean {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in storeExts) return true
+            val orig = origMethods[name]
+            if (orig == ZipEntry.STORED) return true
+            // 新增/替换的 resources.arsc 必须 STORED
+            return name == "resources.arsc"
+        }
+
+        // 内存里已有完整字节的条目（用户替换的内容、arsc、V1 三件套、需 STORED 的原条目）走这里。
         // STORED 必须带 crc/size，否则 ZipOutputStream 直接抛异常。
         fun writeBytes(zos: ZipOutputStream, cs: CountingStream, name: String, data: ByteArray) {
             val entry = ZipEntry(name)
-            val ext = name.substringAfterLast('.', "").lowercase()
-            if (ext in storeExts) {
+            val stored = shouldStore(name)
+            if (stored) {
                 entry.method = ZipEntry.STORED
                 entry.size = data.size.toLong()
                 entry.compressedSize = data.size.toLong()
                 entry.crc = CRC32().also { it.update(data) }.value
-                // Android 11+ 强制要求：STORED 的 resources.arsc 数据必须落在 4 字节边界上，
-                // 否则安装直接失败（"requires the resources.arsc ... aligned on a 4-byte boundary"）。
-                // 做法同 zipalign：在 local header 的 extra 字段里塞填充字节，把数据起点顶到对齐位。
-                val nameLen = name.toByteArray(Charsets.UTF_8).size
-                val base = cs.count + 30 + nameLen   // 30 = local file header 固定部分
-                val pad = ((4 - (base % 4).toInt()) % 4)
-                if (pad != 0) {
-                    // extra 字段最小 4 字节（id 2 + size 2），长度要满足 (base + extraLen) % 4 == 0
-                    var extraLen = pad
-                    while (extraLen < 4) extraLen += 4
-                    val extra = ByteArray(extraLen)
-                    extra[0] = 0x35.toByte()               // id 0xD935 = zipalign 用的 Android 扩展 id
-                    extra[1] = 0xD9.toByte()
-                    val sz = extraLen - 4
-                    extra[2] = (sz and 0xFF).toByte()
-                    extra[3] = ((sz shr 8) and 0xFF).toByte()
-                    entry.extra = extra
+                val align = alignOf(name, true)
+                if (align > 1) {
+                    val extra = alignExtra(cs.count, name, align)
+                    if (extra.isNotEmpty()) entry.extra = extra
                 }
             } else {
                 entry.method = ZipEntry.DEFLATED
@@ -255,8 +288,7 @@ object ApkPackager {
                             writeBytes(zos, cs, name, repl)
                             digests[name] = b64Sha256(repl)
                         } else {
-                            val ext = name.substringAfterLast('.', "").lowercase()
-                            if (ext in storeExts) {
+                            if (shouldStore(name)) {
                                 val bytes = zf.getInputStream(e).use { it.readBytes() }
                                 writeBytes(zos, cs, name, bytes)
                                 digests[name] = b64Sha256(bytes)

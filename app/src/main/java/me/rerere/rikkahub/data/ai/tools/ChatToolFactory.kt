@@ -184,7 +184,7 @@ class ChatToolFactory(
                 "run_shell", "run_cli" -> "cwd"
                 "manage_files", "search_code", "list_file_tree" -> "path"
                 // apk_* 都用 path 指向被操作的 APK，落盘目录取该 APK 所在的 .tool_outputs/
-                "apk_open", "apk_inspect", "apk_smali", "apk_build",
+                "apk_open", "apk_inspect", "apk_smali", "apk_build", "arsc_edit",
                 "so_open", "so_inspect", "so_disasm", "so_patch" -> "path"
                 else -> return defaultDir
             }

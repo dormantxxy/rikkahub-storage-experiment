@@ -31,8 +31,20 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.common.http.await
+import me.rerere.common.android.Logging
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.UUID
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +57,7 @@ import java.security.MessageDigest
 import kotlin.math.abs
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -101,6 +114,10 @@ fun UIAvatar(
     onClick: (() -> Unit)? = null
 ) {
     val filesManager: FilesManager = koinInject()
+    val httpClient: OkHttpClient = koinInject()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val scope = rememberCoroutineScope()
     var showPickOption by remember { mutableStateOf(false) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showUrlInput by remember { mutableStateOf(false) }
@@ -120,10 +137,47 @@ fun UIAvatar(
         aspectRatio = 1f,
     )
 
+    // GIF 直接原样复制保存，不走裁剪（裁剪会把动图编码成静态 JPEG）
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        uri?.let(launchImageCrop)
+        uri?.let { picked ->
+            val mime = filesManager.getFileMimeType(picked)
+            val isGif = mime.equals("image/gif", ignoreCase = true) ||
+                filesManager.getFileNameFromUri(picked)?.endsWith(".gif", ignoreCase = true) == true ||
+                picked.toString().contains(".gif", ignoreCase = true)
+            if (isGif) saveAvatarImage(picked) else launchImageCrop(picked)
+        }
+    }
+
+    /** 把 URL 头像下载到本地 avatar_cache，Avatar.Image 存本地 file://，之后不再请求网络 */
+    fun downloadUrlAvatar(rawUrl: String) {
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val resp = httpClient.newCall(Request.Builder().url(rawUrl).get().build()).await()
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    val body = resp.body
+                    val contentType = body.contentType()?.toString().orEmpty()
+                    val ext = when {
+                        contentType.startsWith("image/gif") || rawUrl.substringBefore('?').endsWith(".gif", true) -> "gif"
+                        contentType.startsWith("image/png") -> "png"
+                        contentType.startsWith("image/webp") -> "webp"
+                        else -> "jpg"
+                    }
+                    val dir = File(context.filesDir, "avatar_cache").apply { mkdirs() }
+                    val target = File(dir, "avatar_${UUID.randomUUID()}.$ext")
+                    body.byteStream().use { input -> target.outputStream().use { out -> input.copyTo(out) } }
+                    target.toUri().toString()
+                }
+            }
+            result.onSuccess { localUrl ->
+                onUpdate?.invoke(Avatar.Image(localUrl))
+            }.onFailure { e ->
+                Logging.log("UIAvatar", "download avatar failed: ${e.message}")
+                toaster.show("头像下载失败: ${e.message ?: "未知错误"}", type = ToastType.Error)
+            }
+        }
     }
 
     Box(modifier = modifier.then(Modifier.size(32.dp))) {
@@ -300,9 +354,14 @@ fun UIAvatar(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (urlInput.isNotBlank()) {
-                            onUpdate?.invoke(Avatar.Image(urlInput.trim()))
+                        val u = urlInput.trim()
+                        if (u.isNotBlank()) {
                             showUrlInput = false
+                            if (u.startsWith("http://", true) || u.startsWith("https://", true)) {
+                                downloadUrlAvatar(u)
+                            } else {
+                                onUpdate?.invoke(Avatar.Image(u))
+                            }
                         }
                     }
                 ) {
